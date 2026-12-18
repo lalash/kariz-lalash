@@ -32,7 +32,8 @@ animated diagrams and a live demo of the panel, in English and Persian:
 
 How it is built: [design and protocol](ROADMAP.md). To help the project go on: [Support Kariz](support.md).
 
-Kariz is source-available under its own [license](../LICENSE): you may read it and run the
-official releases on your own servers; using the core anywhere else is not allowed.
+Kariz is free software under the [GNU AGPL v3.0](../LICENSE): you may run, study, modify and
+redistribute it under the same license. It is based on parts of C-Tunnel and BackPack: see
+[NOTICE](../NOTICE).
 
 In Persian: [README_FA.md](../README_FA.md) covers the same ground in short.

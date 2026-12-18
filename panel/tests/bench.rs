@@ -1,5 +1,6 @@
 //! The benchmark between the panel's own server and a real agent, on this machine: every
-//! transport in both directions is probed, the best few are measured, scored and kept; a
+//! transport in both directions is probed, every one that gets through is measured, scored
+//! and kept; a
 //! second run of the same pair waits for the first, and a run can be stopped.
 
 use std::collections::HashMap;
@@ -13,7 +14,7 @@ use kariz_panel::hub::{Hub, LOCAL};
 use kariz_panel::manage::Systemd;
 
 async fn ended(hub: &Hub, id: &str) -> Bench {
-    for _ in 0..1200 {
+    for _ in 0..4800 {
         let b = hub.bench.get(id).expect("the run is known");
         if !matches!(b.state.as_str(), "probe" | "speed") {
             return b;
@@ -82,6 +83,8 @@ async fn two_servers_are_benchmarked_scored_and_the_result_kept() {
         } else {
             HashMap::new()
         },
+        // One second each way: every transport that gets through is measured.
+        seconds: 1,
     };
 
     let why = |r: anyhow::Result<String>| format!("{:#}", r.unwrap_err());
@@ -101,7 +104,7 @@ async fn two_servers_are_benchmarked_scored_and_the_result_kept() {
     let done = ended(&hub, &id).await;
     let took = started.elapsed();
     assert_eq!(done.state, "done", "{done:#?}");
-    assert!(took < Duration::from_secs(45), "it took {took:?}");
+    assert!(took < Duration::from_secs(180), "it took {took:?}");
 
     // Every transport, both directions; on one machine all of them get through.
     assert!(done.candidates.len() >= 8, "{:#?}", done.candidates);
@@ -136,10 +139,9 @@ async fn two_servers_are_benchmarked_scored_and_the_result_kept() {
     } else {
         assert!(done.ipv6.as_deref().unwrap().starts_with("missing:"));
     }
-    // The best few were measured for speed (and the best over IPv4 and over IPv6, when
-    // they are not among them), and only they are ranked; the best is one of them.
+    // Every one that got through was measured for speed and ranked; the best is one of them.
     let measured: Vec<_> = ok.iter().filter(|c| c.download_mbps.is_some()).collect();
-    assert!((1..=4).contains(&measured.len()), "{measured:#?}");
+    assert_eq!(measured.len(), ok.len(), "{:#?}", done.candidates);
     if v6 {
         for path in ["public", "ipv6"] {
             assert!(measured.iter().any(|c| c.path == path), "{measured:#?}");

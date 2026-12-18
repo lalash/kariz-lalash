@@ -22,6 +22,7 @@ impl Transport for DuplexStream {
 pub(crate) fn config() -> SessionConfig {
     SessionConfig {
         stream_window: WINDOW,
+        max_stream_window: 0,
         max_streams: 2048,
         keepalive: Duration::from_secs(5),
         coalesce: true,
@@ -980,4 +981,25 @@ async fn mixed_opens_are_all_accepted() {
         within(5, server.accept()).await.expect("stream accepted");
     }
     assert!(!client.is_closed() && !server.is_closed());
+}
+
+#[test]
+fn a_stream_window_doubles_only_while_it_holds_the_stream_back() {
+    use super::session::next_window;
+    let ms = Duration::from_millis;
+    let (w, max) = (256 * 1024, 4 * 1024 * 1024);
+    // Half a window taken within two round trips: the window is what limits.
+    assert_eq!(next_window(w, max, Some(ms(100)), Some(ms(80))), 2 * w);
+    // A slow reader, or a path slower than the window: it stays.
+    assert_eq!(next_window(w, max, Some(ms(400)), Some(ms(80))), w);
+    // Nothing to go by yet: no round trip, or no update before this one.
+    assert_eq!(next_window(w, max, Some(ms(10)), None), w);
+    assert_eq!(next_window(w, max, None, Some(ms(80))), w);
+    // Never past the most it may grow to, and not at all when that is the window.
+    assert_eq!(
+        next_window(3 * 1024 * 1024, max, Some(ms(1)), Some(ms(80))),
+        max
+    );
+    assert_eq!(next_window(max, max, Some(ms(1)), Some(ms(80))), max);
+    assert_eq!(next_window(w, w, Some(ms(1)), Some(ms(80))), w);
 }

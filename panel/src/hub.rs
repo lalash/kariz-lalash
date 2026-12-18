@@ -287,6 +287,11 @@ pub struct Hub {
     pub usage: Arc<crate::usage::Usage>,
     /// Private networks and their links.
     pub networks: crate::networks::Networks,
+    /// The panel's domains and each server's ways to the panel.
+    pub routes: crate::routes::Routes,
+    /// The `wss` listeners for agents behind a CDN, on [`crate::routes::CDN_PORT`]:
+    /// running while the panel has a domain.
+    pub(crate) cdn: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// How long a new tunnel has to connect (shortened in tests).
     pub connect_wait: Duration,
     /// Where the panel finds releases and its own files (set once the panel starts).
@@ -325,6 +330,18 @@ const NEXT_POSITION: &str = "(SELECT max(
      coalesce((SELECT max(position) FROM servers), -1),
      coalesce((SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'local_position'), -1)
  ) + 1)";
+
+/// An agent's link that only checked a way to the panel (`HelloReply::probe`).
+#[derive(Debug)]
+struct ProbeOnly(String);
+
+impl std::fmt::Display for ProbeOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "server {} checked a way to the panel", self.0)
+    }
+}
+
+impl std::error::Error for ProbeOnly {}
 
 impl Hub {
     pub fn new(db: Db, kariz_dir: PathBuf) -> Arc<Self> {
@@ -381,11 +398,14 @@ impl Hub {
             release_key: None,
             transport: None,
             listen: None,
+            routes: Vec::new(),
         };
         Arc::new(Self {
             history: crate::history::History::new(db.clone()),
             usage: Arc::new(crate::usage::Usage::new(db.clone())),
             networks: crate::networks::Networks::new(db.clone()),
+            routes: crate::routes::Routes::new(db.clone()),
+            cdn: std::sync::Mutex::default(),
             db,
             local: Agent::with_exec(
                 &state_dir.map_or_else(PathBuf::new, |d| d.join("local-agent.toml")),
@@ -652,6 +672,19 @@ impl Hub {
             .unwrap_or_else(collect::hostname)
     }
 
+    /// What each end of `link` (`a`, then `b`) last said about the other: whether its pings
+    /// across the link are answered ([`crate::linkwatch`]). None for an end that is offline,
+    /// or runs an agent too old to say.
+    pub fn link_alive(&self, link: &crate::networks::Link) -> [Option<crate::wire::LinkAlive>; 2] {
+        let live = self.live();
+        [&link.a, &link.b].map(|server| {
+            live.get(server.as_str())
+                .filter(|l| l.online)
+                .and_then(|l| l.health.as_ref())
+                .and_then(|h| h.links.iter().find(|x| x.name == link.ifname).cloned())
+        })
+    }
+
     /// Whether a server can be asked right now (the panel's own always can).
     pub fn is_online(&self, server: &str) -> bool {
         server == LOCAL || self.live().get(server).is_some_and(|l| l.online)
@@ -737,6 +770,41 @@ impl Hub {
             .collect()
     }
 
+    /// The ways to the panel an agent is told: those of its server's list, else none (it
+    /// dials the panel's address).
+    pub fn agent_routes_of(&self, server: &str) -> Vec<crate::wire::Route> {
+        if !self
+            .routes
+            .servers_with_lists()
+            .is_ok_and(|s| s.iter().any(|x| x == server))
+        {
+            return Vec::new();
+        }
+        self.routes
+            .list(server)
+            .and_then(|l| self.routes.for_agent(&l))
+            .unwrap_or_default()
+    }
+
+    /// Sends a server's ways to the panel to its agent, which keeps them. Errors:
+    /// `offline`, `old_agent_routes` (an agent older than routes), or what it said.
+    pub async fn push_routes(&self, server: &str) -> Result<()> {
+        if server == LOCAL {
+            return Ok(());
+        }
+        let routes = self.routes.for_agent(&self.routes.list(server)?)?;
+        let raw = self
+            .ask_within(server, &Request::Routes { routes }, REQUEST_TIMEOUT)
+            .await
+            .map_err(|_| anyhow!("offline"))?;
+        match serde_json::from_slice::<Ack>(&raw) {
+            Ok(ack) if ack.ok => Ok(()),
+            Ok(ack) if ack.error.as_deref() == Some("unknown request") => bail!("old_agent_routes"),
+            Ok(ack) => bail!("{}", ack.error.unwrap_or_default()),
+            Err(_) => bail!("old_agent_routes"),
+        }
+    }
+
     /// A join code for a new server: `name` (optional) is what it will be called, and
     /// `panel` where it should dial.
     pub fn create_join(&self, name: Option<&str>, panel: &str) -> Result<String> {
@@ -750,14 +818,40 @@ impl Hub {
         panel: &str,
         transport: Option<&str>,
     ) -> Result<String> {
+        self.create_join_routed(name, panel, transport, None)
+    }
+
+    /// Like [`Hub::create_join_via`], with the server's ways to the panel (`routes`): the
+    /// code carries them to the agent, and the server gets them as its list once it joins.
+    pub fn create_join_routed(
+        &self,
+        name: Option<&str>,
+        panel: &str,
+        transport: Option<&str>,
+        routes: Option<&[crate::routes::RouteSpec]>,
+    ) -> Result<String> {
         if transport.is_some_and(|x| !join::valid_transport(x)) {
             bail!("unknown transport");
         }
+        let agent_routes = match routes {
+            Some(list) => {
+                // Checked as a server's list would be, under a name no server has.
+                self.routes.check_list(list)?;
+                self.routes.for_agent(list)?
+            }
+            None => Vec::new(),
+        };
         let secret = random_hex(16)?;
         let t = now();
         self.db.conn().execute(
-            "INSERT INTO joins (hash, name, created, expires, used) VALUES (?1, ?2, ?3, ?4, 0)",
-            params![hash_token(&secret), name.unwrap_or(""), t, t + JOIN_TTL],
+            "INSERT INTO joins (hash, name, created, expires, used, routes) VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+            params![
+                hash_token(&secret),
+                name.unwrap_or(""),
+                t,
+                t + JOIN_TTL,
+                routes.map(serde_json::to_string).transpose()?.unwrap_or_default()
+            ],
         )?;
         Ok(join::encode(&JoinCode {
             p: panel.to_owned(),
@@ -767,6 +861,7 @@ impl Hub {
             x: transport.map(str::to_owned),
             g: None,
             l: None,
+            r: agent_routes,
         }))
     }
 
@@ -854,6 +949,7 @@ impl Hub {
             x: transport.map(str::to_owned),
             g: link,
             l: listen,
+            r: self.agent_routes_of(id),
         }))
     }
 
@@ -1037,7 +1133,7 @@ impl Hub {
         {
             bail!("address_taken:{other}");
         }
-        if kind == LinkKind::Vxlan || v6 {
+        if kind != LinkKind::Gre || v6 {
             crate::netops::check_kind(self, LOCAL, kind, v6)
                 .await
                 .map_err(|e| anyhow!(e))?;
@@ -1222,7 +1318,7 @@ impl Hub {
     /// The private network a server added over a link takes its addresses from: the one
     /// asked for, else the first of `kind` there is, else a new one of that kind (`kariz` for
     /// GRE, `kariz-vxlan` on UDP 4789 for VXLAN, on a pool no server routes).
-    fn network_for_join(&self, wanted: Option<&str>, kind: LinkKind) -> Result<String> {
+    pub(crate) fn network_for_join(&self, wanted: Option<&str>, kind: LinkKind) -> Result<String> {
         let all = self.networks.networks()?;
         if let Some(id) = wanted {
             return all
@@ -1237,6 +1333,8 @@ impl Hub {
         let base = match kind {
             LinkKind::Gre => "kariz",
             LinkKind::Vxlan => "kariz-vxlan",
+            LinkKind::Ipip => "kariz-ipip",
+            LinkKind::Fou => "kariz-fou",
         };
         // A name taken by a network of the other kind gets a number.
         let name = (1..)
@@ -1522,6 +1620,7 @@ impl Hub {
             let conn = self.db.conn();
             conn.execute("DELETE FROM reverse_links WHERE server = ?1", [id])?;
             conn.execute("DELETE FROM agent_ports WHERE server = ?1", [id])?;
+            conn.execute("DELETE FROM server_routes WHERE server = ?1", [id])?;
             conn.execute("DELETE FROM server_addrs WHERE server = ?1", [id])?;
             conn.execute("DELETE FROM server_addr6 WHERE server = ?1", [id])?;
             conn.execute("DELETE FROM server_seen WHERE server = ?1", [id])?;
@@ -1620,6 +1719,11 @@ impl Hub {
                 .and_then(|r| r);
         let (id, hello) = match identified {
             Ok(found) => found,
+            Err(e) if e.downcast_ref::<ProbeOnly>().is_some() => {
+                debug!(link, %peer_ip, "{e}");
+                session.close();
+                return Ok(());
+            }
             Err(e) => {
                 // Said at warn: this is why a new server never shows up.
                 warn!(error = %format!("{e:#}"), "an agent could not be identified");
@@ -1657,6 +1761,16 @@ impl Hub {
         // And the servers at the other ends of those links: this one may have a new address,
         // and a link that went down on their side while it was away is made again.
         self.net_sync_peers(&id);
+        // Its ways to the panel, if it has a list (they may have changed while it was away).
+        if self
+            .routes
+            .servers_with_lists()
+            .is_ok_and(|s| s.contains(&id))
+        {
+            if let Err(e) = self.push_routes(&id).await {
+                debug!(server = %id, error = %format!("{e:#}"), "the ways to the panel could not be sent");
+            }
+        }
         let result = self.poll(&id, &session).await;
         // Said at warn, with the reason: when a server goes offline by itself, this is the
         // line that tells why (the agent's own log has the other end of it).
@@ -1727,6 +1841,11 @@ impl Hub {
                 self.note_error(id, "wrong_key", String::new());
                 bail!("an agent with a wrong proof for {id}");
             }
+            if hello.probe {
+                // A check that this way to the panel works: proven, and let go. The
+                // agent's working link (if any) stays as it is.
+                return Err(ProbeOnly(id.clone()).into());
+            }
             self.db.conn().execute(
                 "UPDATE servers SET last_seen = ?2, version = ?3, arch = ?4, host = ?5 WHERE id = ?1",
                 params![id, now(), hello.version, hello.arch, hello.hostname],
@@ -1756,10 +1875,22 @@ impl Hub {
                     wanted
                 };
                 let (id, key, name) = self.register(&wanted, &hello)?;
-                self.db.conn().execute(
-                    "UPDATE joins SET server = ?2 WHERE hash = ?1",
-                    params![hash, id],
-                )?;
+                let routes: String = {
+                    let conn = self.db.conn();
+                    conn.execute(
+                        "UPDATE joins SET server = ?2 WHERE hash = ?1",
+                        params![hash, id],
+                    )?;
+                    conn.query_row("SELECT routes FROM joins WHERE hash = ?1", [&hash], |r| {
+                        r.get(0)
+                    })?
+                };
+                // The ways to the panel chosen with the code become the server's list.
+                if let Ok(list) = serde_json::from_str::<Vec<crate::routes::RouteSpec>>(&routes) {
+                    if let Err(e) = self.routes.set_list(&id, &list) {
+                        warn!(server = %id, error = %format!("{e:#}"), "the ways to the panel of its code were not kept");
+                    }
+                }
                 (id, key, name)
             }
             // A server the panel knows, taken over by a new agent: the same id and name, a
@@ -1988,6 +2119,20 @@ impl Hub {
     /// The panel's own server, sampled here (no link).
     pub async fn run_local(self: Arc<Self>) {
         self.local.restore_net().await;
+        self.local.watch_links();
+        // The path MTU of every link is measured again now and then, and the link fitted
+        // to it (`netops::recheck_mtus`).
+        {
+            let hub = Arc::downgrade(&self);
+            tokio::spawn(async move {
+                let mut pending = HashMap::new();
+                loop {
+                    tokio::time::sleep(crate::netops::RECHECK_EVERY).await;
+                    let Some(hub) = hub.upgrade() else { break };
+                    crate::netops::recheck_mtus(&hub, &mut pending).await;
+                }
+            });
+        }
         if let Err(e) = self.net_flush(LOCAL).await {
             warn!(error = %format!("{e:#}"), "deleted links' interfaces could not be removed yet");
         }
@@ -2012,7 +2157,10 @@ impl Hub {
                 let _ = self.check_update().await;
             }
             round = round.wrapping_add(1);
-            let health = sampler.sample();
+            let health = Health {
+                links: self.local.links_alive(),
+                ..sampler.sample()
+            };
             let tunnels = collect::tunnels(&self.kariz_dir, &*self.services).await;
             {
                 let mut live = self.live();

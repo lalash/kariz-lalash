@@ -36,8 +36,12 @@ pub enum Side {
 
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
-    /// Receive window per stream, in bytes.
+    /// Receive window per stream, in bytes, to start with.
     pub stream_window: u32,
+    /// The most a stream's receive window grows to when its reader keeps up and the
+    /// window, not the path, limits it (see `session::next_window`); at or below
+    /// `stream_window` (0 too) the window stays as it is.
+    pub max_stream_window: u32,
     pub max_streams: usize,
     /// Ping interval; a peer silent for twice this long is considered dead.
     pub keepalive: Duration,
@@ -54,6 +58,7 @@ impl SessionConfig {
     pub fn new(mux: &MuxSettings) -> Self {
         Self {
             stream_window: mux.stream_window.min(u32::MAX as usize) as u32,
+            max_stream_window: mux.max_stream_window.min(u32::MAX as usize) as u32,
             max_streams: mux.max_streams,
             keepalive: mux.ping_interval,
             coalesce: mux.coalesce,

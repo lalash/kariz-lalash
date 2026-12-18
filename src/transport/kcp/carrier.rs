@@ -12,6 +12,8 @@ use tracing::debug;
 use crate::transport::mark_dscp;
 
 #[cfg(target_os = "linux")]
+use crate::transport::icmp::IcmpSocket;
+#[cfg(target_os = "linux")]
 use crate::transport::paqet::raw;
 
 /// One socket for one KCP or Paqet stream: a Datagram-type interface over either a UDP
@@ -28,6 +30,8 @@ enum Kind {
     Udp(Arc<UdpSocket>),
     #[cfg(target_os = "linux")]
     Paqet(Arc<raw::RawSocket>),
+    #[cfg(target_os = "linux")]
+    Icmp(Arc<IcmpSocket>),
 }
 
 impl PacketSocket {
@@ -108,6 +112,45 @@ impl PacketSocket {
         }
     }
 
+    /// Binds the ICMP echo listener (Linux IPv4 only). `id` is the tunnel's echo
+    /// identifier, derived from its token.
+    pub(crate) fn icmp_listen(addr: SocketAddr, buffer: usize, id: u16) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let socket = Arc::new(IcmpSocket::listen(addr, buffer, id)?);
+            let local = socket.local_addr();
+            Ok(Self {
+                kind: Kind::Icmp(socket),
+                local,
+                peer: None,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (addr, buffer, id);
+            Err(icmp_unsupported())
+        }
+    }
+
+    /// Creates the dialing side of the ICMP echo carrier (Linux IPv4 only).
+    pub(crate) fn icmp_dial(peer: SocketAddr, buffer: usize, id: u16) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let socket = Arc::new(IcmpSocket::dial(peer, buffer, id)?);
+            let local = socket.local_addr();
+            Ok(Self {
+                kind: Kind::Icmp(socket),
+                local,
+                peer: Some(peer),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (peer, buffer, id);
+            Err(icmp_unsupported())
+        }
+    }
+
     pub(crate) fn local_addr(&self) -> SocketAddr {
         self.local
     }
@@ -116,11 +159,15 @@ impl PacketSocket {
         self.peer
     }
 
+    /// Whether the carrier frames packets in synthetic TCP (Paqet), so the wire meter
+    /// counts their TCP overhead. ICMP and UDP are counted plain.
     pub(crate) fn is_paqet(&self) -> bool {
         match &self.kind {
             Kind::Udp(_) => false,
             #[cfg(target_os = "linux")]
             Kind::Paqet(_) => true,
+            #[cfg(target_os = "linux")]
+            Kind::Icmp(_) => false,
         }
     }
 
@@ -130,6 +177,8 @@ impl PacketSocket {
             Kind::Udp(socket) => socket.recv(buf).await,
             #[cfg(target_os = "linux")]
             Kind::Paqet(socket) => socket.recv(buf).await.map(|(len, _)| len),
+            #[cfg(target_os = "linux")]
+            Kind::Icmp(socket) => socket.recv(buf).await.map(|(len, _)| len),
         }
     }
 
@@ -139,6 +188,8 @@ impl PacketSocket {
             Kind::Udp(socket) => socket.recv_from(buf).await,
             #[cfg(target_os = "linux")]
             Kind::Paqet(socket) => socket.recv(buf).await,
+            #[cfg(target_os = "linux")]
+            Kind::Icmp(socket) => socket.recv(buf).await,
         }
     }
 
@@ -149,6 +200,8 @@ impl PacketSocket {
             Kind::Udp(socket) => socket.try_send(payload),
             #[cfg(target_os = "linux")]
             Kind::Paqet(socket) => socket.try_send(payload, _scratch),
+            #[cfg(target_os = "linux")]
+            Kind::Icmp(socket) => socket.try_send(payload, _scratch),
         }
     }
 
@@ -163,8 +216,18 @@ impl PacketSocket {
             Kind::Udp(socket) => socket.try_send_to(payload, peer),
             #[cfg(target_os = "linux")]
             Kind::Paqet(socket) => socket.try_send_to(payload, peer, _scratch),
+            #[cfg(target_os = "linux")]
+            Kind::Icmp(socket) => socket.try_send_to(payload, peer, _scratch),
         }
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn icmp_unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "icmp is only supported on Linux",
+    )
 }
 
 pub(super) fn bind_udp(addr: SocketAddr, buffer: usize, dscp: Option<u8>) -> io::Result<UdpSocket> {

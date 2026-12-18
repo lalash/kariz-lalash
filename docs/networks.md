@@ -1,4 +1,4 @@
-# Private networks (GRE and VXLAN)
+# Private networks (GRE, IPIP, FOU and VXLAN)
 
 The panel can join your servers into a **private network**: each pair gets a GRE or VXLAN link with
 private addresses (`10.77.0.1`, `10.77.0.2`, ...) that the panel hands out so that **no two are
@@ -17,18 +17,37 @@ do not forward it. It suits two servers whose public addresses reach each other;
 hiding from filtering**. The panel tests that packets pass before it keeps a link, and says so
 if they do not.
 
-## GRE or VXLAN
+## GRE, IPIP, FOU or VXLAN
 
-A network is one or the other, chosen when it is made, and all its links are of that kind.
+A network is one kind, chosen when it is made, and all its links are of that kind.
 
-| | GRE | VXLAN |
-|---|---|---|
-| On the wire | IP protocol 47 | UDP datagrams to one port (4789 unless you pick another) |
-| Added per packet | 28 bytes (MTU 1472) | 50 bytes (MTU 1450) |
-| Over IPv6 | `ip6gre`: 48 bytes (MTU 1452) | 70 bytes (MTU 1430) |
-| Passes where | protocol 47 is let through | UDP to that port is let through |
-| Kernel module | `ip_gre` (`ip6_gre` over IPv6) | `vxlan` |
-| Needs on both servers | any version | Kariz 2.6 or newer |
+| | GRE | IPIP | FOU | VXLAN |
+|---|---|---|---|---|
+| On the wire | IP protocol 47 | IP protocol 4 | IPIP inside UDP to one port (5555 unless you pick another) | UDP datagrams to one port (4789 unless you pick another) |
+| Added per packet | 28 bytes (MTU 1472) | 20 bytes (MTU 1480) | 28 bytes (MTU 1472) | 50 bytes (MTU 1450) |
+| Over IPv6 | `ip6gre`: 48 bytes (MTU 1452) | no | no | 70 bytes (MTU 1430) |
+| Passes where | protocol 47 is let through | protocol 4 is let through | UDP to that port is let through | UDP to that port is let through |
+| Kernel module | `ip_gre` (`ip6_gre` over IPv6) | `ipip` | `fou` and `ipip` | `vxlan` |
+| Carries | IP packets | IP packets | IP packets | Ethernet frames |
+| Needs on both servers | any version | a Kariz that knows IPIP | a Kariz that knows FOU | Kariz 2.6 or newer |
+
+**IPIP** is the lightest of all: only the outer IPv4 header. **FOU** (foo-over-UDP) is IPIP with
+a UDP header between: for a path that drops protocols 47 and 4 but carries UDP, like VXLAN, but
+it carries IP packets rather than Ethernet frames, so it adds 22 bytes less, and the `gre`
+transport (the kernel forward) runs over it. The source port of each FOU packet follows its flow,
+so a path that spreads flows by port can spread them. Each server opens the network's port for
+FOU once, whatever the number of links on it, and closes it with its last link.
+
+Neither has a key, so the kernel tells their tunnels apart by the two addresses alone: two
+servers get **one IPIP or FOU link at most**, whichever network it is in (another is refused
+with *these two servers already have an IPIP or FOU link*). Neither is encrypted; both run
+between IPv4 addresses only.
+
+FOU carries IPIP, not GRE, on purpose. With GRE inside, a receiving server whose kernel merges
+packets (GRO, on by default) dropped most of them: on Ubuntu 24.04's kernel between the test
+servers, a download over GRE in FOU ran at a tenth of the speed of the same path over GRE, with
+the drops counted as `UdpInErrors`. Merged GRE-in-UDP packets lose their UDP-tunnel mark, and the
+FOU socket drops what it takes for plain UDP; IPIP's merge keeps the mark.
 
 Pick **VXLAN** when GRE does not get through between your two servers (a provider or a NAT that
 drops protocol 47) but UDP does; otherwise GRE is lighter. VXLAN is no harder to recognise than
@@ -84,10 +103,32 @@ or go back to the default. The change is made on both servers at once and **in p
 interface stays, so the tunnels over it keep their connections. On a server,
 `kariz-panel net pmtu ADDRESS` measures the path to another server by hand.
 
+**Every half hour the panel measures the path of every link again** (both servers, as when
+it was made) and fits the link to it, in place: a path that became smaller lowers the link at
+once, and one that grew raises it when two measurements in a row agree. A link whose MTU was
+set by hand is left alone, and so is one with a server that is offline or older than 2.7. Each
+change is in the audit log (*link kz-XXXXX MTU 1472 -> 1372 ...*).
+
 Before 2.7 a GRE link had 1476, 4 bytes too many for its keyed header. A server that runs an
 older agent keeps 1476 (it could only change it by making the link again); once it runs 2.7 its
 links change to 1472 in place, by themselves. Changing a link's MTU from the panel needs 2.7 on
 both servers.
+
+## Is a link up?
+
+A GRE or VXLAN link has no handshake: its interface is up as soon as it is made, whether or not
+anything reaches the other end. So **each server pings the other end's private address across
+every link every five seconds**, and the *Networks* page shows a dot on each link: green when
+both ends get answers, red when one does not (fifteen seconds without an answer), and dashed
+when neither server says (offline, or an agent older than 2.9). Hover it for what each end
+says: the round trip, or how long it has had no answer.
+
+A red link says under it which end gets no answer. When the server of that end has a firewall
+that looks like it drops GRE (an `INPUT` rule that drops protocol 47 or everything, or a DROP
+policy with nothing that accepts GRE), it names the rule and the one to add, for example
+`iptables -I INPUT -p gre -s PEER -j ACCEPT`. The panel never adds it itself. The firewall is
+read only while a link is silent, at most once a minute, and jumps to other chains are not
+followed (ufw's, say): a firewall it cannot read says nothing rather than something wrong.
 
 ## Use it
 

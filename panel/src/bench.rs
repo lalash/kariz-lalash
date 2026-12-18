@@ -1,7 +1,7 @@
 //! The benchmark: which transport gets through best between two servers, before a tunnel
 //! is built between them (or to see whether a tunnel has a better choice).
 //!
-//! It takes about 20 seconds, in two stages:
+//! It takes about a minute or two, in two stages:
 //!
 //! 1. **Probe.** For each candidate (a transport, a path: the public address or a GRE link
 //!    between the two, and a direction: which server listens) one server listens for a test
@@ -10,8 +10,13 @@
 //!    grouped in lanes, one per listening server and per kind of port (TCP or UDP): a lane's
 //!    candidates take turns on the same port (the one the tunnel would use), the lanes run
 //!    side by side.
-//! 2. **Speed.** The best three of the probe (different transports first) move data each way
-//!    for two seconds, one after the other.
+//! 2. **Speed.** Every candidate that got through moves data each way for two seconds, one
+//!    after the other (best of the probe first, so a stopped run has the likeliest ones):
+//!    each row of the result has its download, upload, round trip, jitter and loss.
+//!
+//! A pair with a GRE link has a `gre` candidate too (direct only): the kernel GRE tunnel
+//! (`transport = "gre"`), measured with a test stream across the link itself, which is what
+//! such a tunnel's traffic crosses.
 //!
 //! Every candidate gets a score from 0 to 100: speed, latency and stability, weighted by the
 //! tunnel's profile (gaming cares most about latency, ultraspeed about speed). The last
@@ -44,13 +49,11 @@ const SPEED_PING: Duration = Duration::from_millis(300);
 /// Seconds of data each way in the speed stage, and on how many streams.
 const SPEED_SECONDS: u32 = 2;
 const SPEED_STREAMS: usize = 4;
-/// Candidates that get the speed stage.
-const SPEED_TOP: usize = 3;
 /// Test listeners an agent holds at once (four lanes listen on one server: TCP and UDP, over
 /// IPv4 and IPv6, and a listener nobody came to waits a while before it goes).
 const MAX_LISTENERS: usize = 12;
 /// The whole run, whatever happens.
-const BUDGET: Duration = Duration::from_secs(60);
+const BUDGET: Duration = Duration::from_secs(300);
 /// The first release whose agents measure Paqet in a benchmark.
 const PAQET_BENCH_SINCE: &str = "2.8.0-beta.2";
 
@@ -387,6 +390,10 @@ pub struct Ask {
     pub hosts: HashMap<String, String>,
     #[serde(skip)]
     pub hosts6: HashMap<String, String>,
+    /// Seconds of data each way in the speed stage; 0: [`SPEED_SECONDS`]. The tests, which
+    /// measure every transport on one machine, make it shorter. Not read from a request.
+    #[serde(skip)]
+    pub seconds: u32,
 }
 
 fn balanced() -> String {
@@ -427,10 +434,15 @@ fn candidates(
                 && ((l.a == ask.entry && l.b == ask.exit) || (l.a == ask.exit && l.b == ask.entry))
         })
     };
-    let private: Vec<&crate::networks::Link> = [LinkKind::Gre, LinkKind::Vxlan]
-        .into_iter()
-        .filter_map(between)
-        .collect();
+    let private: Vec<&crate::networks::Link> = [
+        LinkKind::Gre,
+        LinkKind::Ipip,
+        LinkKind::Fou,
+        LinkKind::Vxlan,
+    ]
+    .into_iter()
+    .filter_map(between)
+    .collect();
     let modes: Vec<&str> = if ask.modes.is_empty() {
         vec!["reverse", "direct"]
     } else {
@@ -537,6 +549,17 @@ fn candidates(
             for transport in &gre_transports {
                 add(
                     transport,
+                    l.kind.as_str(),
+                    end.clone(),
+                    Some(l.network.clone()),
+                    None,
+                );
+            }
+            // The kernel forward tunnel itself: direct only, and only over a link that
+            // carries IP packets (GRE, IPIP, FOU).
+            if l.kind.routed() && mode == "direct" {
+                add(
+                    "gre",
                     l.kind.as_str(),
                     end.clone(),
                     Some(l.network.clone()),
@@ -703,38 +726,19 @@ async fn run_all(
         return Ok(());
     }
 
-    // Stage 2: the best few of the probe, different transports first, one after the other.
+    // Stage 2: every candidate that got through, best of the probe first, one after the
+    // other (side by side they would share the path, and each would measure less).
     hub.bench.with(id, |b| {
         b.state = "speed".into();
         score(b);
     });
     let probed = hub.bench.get(id).ok_or_else(|| anyhow!("gone"))?;
-    let mut ranked: Vec<&Candidate> = probed
+    let mut picked: Vec<Candidate> = probed
         .candidates
-        .iter()
+        .into_iter()
         .filter(|c| c.state == "ok")
         .collect();
-    ranked.sort_by_key(|c| std::cmp::Reverse(c.score));
-    let mut picked: Vec<Candidate> = Vec::new();
-    for c in &ranked {
-        if picked.len() < SPEED_TOP && !picked.iter().any(|p| p.transport == c.transport) {
-            picked.push((*c).clone());
-        }
-    }
-    for c in &ranked {
-        if picked.len() < SPEED_TOP && !picked.iter().any(|p| p.key == c.key) {
-            picked.push((*c).clone());
-        }
-    }
-    // IPv4 and IPv6 are compared on speed too: the best of each that got through is
-    // measured, even past the first few.
-    for path in ["public", "ipv6"] {
-        if !picked.iter().any(|p| p.path == path) {
-            if let Some(c) = ranked.iter().find(|c| c.path == path) {
-                picked.push((*c).clone());
-            }
-        }
-    }
+    picked.sort_by_key(|c| std::cmp::Reverse(c.score));
     for c in picked {
         if stop.load(Ordering::SeqCst) {
             return Ok(());
@@ -755,7 +759,11 @@ async fn run_all(
             &ask.profile,
             port,
             SPEED_PING,
-            SPEED_SECONDS,
+            if ask.seconds > 0 {
+                ask.seconds
+            } else {
+                SPEED_SECONDS
+            },
         )
         .await;
         hub.bench.candidate(id, &c.key, |x| {
@@ -804,7 +812,7 @@ async fn measure(
             &c.listener,
             &Request::BenchListen {
                 token: token.into(),
-                transport: c.transport.clone(),
+                transport: wire_transport(&c.transport).into(),
                 profile: profile.into(),
                 port,
                 wait_ms: LISTEN_WAIT.as_millis() as u32,
@@ -838,7 +846,7 @@ async fn measure(
             &Request::BenchDial {
                 addr: format!("{host}:{}", listening.port),
                 token: token.into(),
-                transport: c.transport.clone(),
+                transport: wire_transport(&c.transport).into(),
                 profile: profile.into(),
                 ping_ms: ping.as_millis() as u32,
                 seconds,
@@ -856,6 +864,17 @@ async fn measure(
         Err(e) => failed(agent_error(&e)),
     };
     (Some(listening.port), measured)
+}
+
+/// The transport the agents measure a candidate with: the kernel GRE tunnel (`gre`) has no
+/// test session of its own, so a `tcpmux` stream across the GRE link stands in for it (the
+/// link is what its traffic crosses).
+fn wire_transport(transport: &str) -> &str {
+    if transport == "gre" {
+        "tcpmux"
+    } else {
+        transport
+    }
 }
 
 /// An agent that does not know the benchmark answers with something else.
@@ -1065,6 +1084,7 @@ mod tests {
             sni: None,
             hosts: HashMap::from([(b.clone(), "192.0.2.2".to_owned())]),
             hosts6: HashMap::new(),
+            seconds: 0,
         };
         let paths = |hub: &Hub| {
             let (c, _) = candidates(hub, &[], &ask).unwrap();
@@ -1094,11 +1114,29 @@ mod tests {
             .create_links(&gre.id, &[(a.clone(), b.clone())], &Default::default())
             .unwrap();
         let both = paths(&hub);
-        assert_eq!(both.len(), 6);
-        assert_eq!(both.iter().filter(|(p, ..)| p == "gre").count(), 3);
+        assert_eq!(both.len(), 7);
+        assert_eq!(
+            both.iter().filter(|(p, ..)| p == "gre").count(),
+            4,
+            "tcpmux, kcp, quic and the kernel GRE tunnel"
+        );
         assert!(both
             .iter()
             .any(|(p, t, host)| p == "gre" && t == "kcp" && host == "10.77.0.2"));
+        assert!(both
+            .iter()
+            .any(|(p, t, host)| p == "gre" && t == "gre" && host == "10.77.0.2"));
+        // The kernel GRE tunnel is direct only.
+        let reverse = Ask {
+            modes: vec!["reverse".into()],
+            hosts: HashMap::from([(a.clone(), "192.0.2.1".to_owned())]),
+            ..ask.clone()
+        };
+        let (c, _) = candidates(&hub, &[], &reverse).unwrap();
+        assert!(c.iter().any(|c| c.path == "gre"));
+        assert!(!c.iter().any(|c| c.transport == "gre"));
+        assert_eq!(wire_transport("gre"), "tcpmux");
+        assert_eq!(wire_transport("kcp"), "kcp");
     }
 
     #[test]

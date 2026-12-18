@@ -1022,6 +1022,9 @@ label.sp-opt { display: inline-flex; align-items: center; gap: var(--sp-2); min-
 .mtu-btn { display: inline-flex; align-items: center; gap: var(--sp-1); padding: 2px var(--sp-2); border: var(--hairline) solid transparent; border-radius: var(--r-2); background: none; color: inherit; font: inherit; cursor: pointer; }
 .mtu-btn:hover, .mtu-btn:focus-visible { border-color: var(--line-strong); }
 .mtu-btn svg { color: var(--text-3); }
+/* A link whose far end does not answer: what each end says, and what is in the way. */
+.lk-down { display: flex; flex-direction: column; gap: 2px; margin-top: var(--sp-1); font-weight: 400; }
+.lk-hint { color: var(--warn); overflow-wrap: anywhere; }
 .mtu-now { display: flex; align-items: center; gap: var(--sp-2); margin: var(--sp-3) 0; }
 .mtu-acts { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-bottom: var(--sp-3); }
 .mtu-own { display: flex; gap: var(--sp-2); }
@@ -1622,3 +1625,61 @@ label.sp-opt { display: inline-flex; align-items: center; gap: var(--sp-2); min-
   .us-chart-wait { animation: none; }
 }
 .cal-arrow { display: inline-flex; }
+
+/* ---- benchmark: the chart of every method's speed, and the table of all it measured ---- */
+.bench-chart { margin: 0; display: grid; gap: var(--sp-2); padding: var(--sp-3); border: var(--hairline) solid var(--card-edge); border-radius: var(--r-3); }
+.bench-chart.is-empty { min-height: 72px; place-items: center; text-align: center; }
+.bench-chart-key { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-3); }
+.bench-chart-key span { display: inline-flex; align-items: center; gap: 6px; }
+.bench-chart-key i { width: 10px; height: 10px; border-radius: 3px; }
+.bench-chart-key .k-down, .bench-chart .b-down { background: var(--water); fill: var(--water); }
+.bench-chart-key .k-up, .bench-chart .b-up { background: var(--accent); fill: var(--accent); }
+.bench-chart-scroll { overflow-x: auto; }
+.bench-chart svg { display: block; width: 100%; height: auto; margin-inline: auto; }
+.bench-chart rect { transition: y var(--dur-long) var(--ease-out), height var(--dur-long) var(--ease-out); }
+.bench-chart .grid { stroke: var(--card-edge); stroke-width: 1; }
+.bench-chart .tick, .bench-chart .lbl, .bench-chart .val { fill: var(--text-3); font-size: 11px; font-family: var(--font-mono, monospace); }
+.bench-chart .val { fill: var(--text-2); font-size: 10px; }
+.bench-chart .b-live { fill: var(--water); opacity: 0.35; animation: bench-pulse 1s ease-in-out infinite alternate; }
+.bench-chart .is-measuring .lbl { fill: var(--water); }
+.bench-chart-note { margin: 0; }
+@keyframes bench-pulse { from { opacity: 0.15; } to { opacity: 0.55; } }
+
+.bench-table-wrap { overflow-x: auto; border: var(--hairline) solid var(--card-edge); border-radius: var(--r-3); }
+.bench-table { width: 100%; min-width: 760px; border-collapse: collapse; font-size: var(--fs-sm); }
+.bench-table th, .bench-table td { padding: 6px var(--sp-2); border-top: var(--hairline) solid var(--card-edge); text-align: start; vertical-align: middle; white-space: nowrap; }
+.bench-table thead th { border-top: 0; color: var(--text-3); font-size: var(--fs-xs); font-weight: 500; }
+.bench-table .c-pos { width: 2.2em; color: var(--text-3); text-align: center; }
+.bench-table .c-method { font-weight: 400; }
+.bench-table .c-method .bench-chips { margin-inline-start: var(--sp-2); }
+.bench-table .c-num { text-align: end; }
+.bench-table .c-speed { min-width: 6.5em; }
+.bench-table .c-speed b { font-weight: 600; }
+.bench-table .c-why { white-space: normal; color: var(--text-2); }
+.bench-table .c-act { text-align: end; }
+.bench-table tr.st-fail .c-method, .bench-table tr.st-skip .c-method { opacity: 0.7; }
+.bench-table tr.st-fail .c-pos svg { color: var(--warn); }
+.bench-table tr.st-ok .c-pos svg { color: var(--ok); }
+.bench-table tr.st-speed { background: color-mix(in srgb, var(--water) 7%, transparent); }
+.bench-tbar { display: block; height: 4px; margin-top: 3px; overflow: hidden; border-radius: var(--r-pill); background: var(--accent-soft); }
+.bench-tbar i { display: block; height: 100%; margin-inline-start: auto; border-radius: inherit; transition: width var(--dur-long) var(--ease-out); }
+.bench-tbar.down i { background: var(--water); }
+.bench-tbar.up i { background: var(--accent); }
+.bench-tbar.live { width: 5em; margin-inline-start: auto; }
+.bench-tbar.live i { width: 40%; background: var(--water); animation: bench-slide 1.1s ease-in-out infinite; }
+@keyframes bench-slide { from { transform: translateX(-120%); } to { transform: translateX(260%); } }
+.sr-only-th { width: 1px; }
+@media (prefers-reduced-motion: reduce) {
+  .bench-chart .b-live, .bench-tbar.live i { animation: none; }
+}
+
+/* Ways to the panel: one row per way, in the order the agent tries them. */
+.route-list { list-style: none; margin: var(--sp-3) 0; padding: 0; display: grid; gap: var(--sp-1); counter-reset: way; }
+.route-list li { display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-2); counter-increment: way; }
+.route-list li::before { content: counter(way) "."; font-weight: 600; min-width: 1.5em; }
+.route-list li.off { opacity: 0.55; }
+.route-list li .grow { flex: 1; }
+.route-list .ok { color: var(--ok); }
+.route-list .err { color: var(--danger); }
+/* Settings, Domains: the form for a new one. */
+.dom-add { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: var(--sp-2); align-items: end; margin-top: var(--sp-3); }

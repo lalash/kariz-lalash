@@ -76,6 +76,9 @@ fn shape<'a>(
         profile: Some(profile(profile_name)?),
         any: true,
         sni,
+        host: None,
+        proxy: None,
+        cert_dir: None,
     })
 }
 

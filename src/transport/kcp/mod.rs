@@ -58,6 +58,7 @@ const KEY_CONTEXT: &str = "kariz 2026-10 kcp packets v1";
 /// Paqet's packet key is derived from the same token under its own context: a Paqet
 /// packet cannot be opened as a KCP one, or the other way round.
 const PAQET_KEY_CONTEXT: &str = "kariz 2026-10 paqet packets v1";
+const ICMP_KEY_CONTEXT: &str = "kariz 2026-10 icmp packets v1";
 
 /// Packet types, the first byte of a packet's plaintext.
 const PACKET_DATA: u8 = 0;
@@ -117,6 +118,8 @@ pub struct KcpParams {
     pub config: KcpConfig,
     key: Key,
     carrier: CarrierKind,
+    /// The ICMP echo identifier (from the token); meaningful only for `CarrierKind::Icmp`.
+    icmp_id: u16,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -124,6 +127,7 @@ enum CarrierKind {
     #[default]
     Udp,
     Paqet,
+    Icmp,
 }
 
 impl fmt::Debug for KcpParams {
@@ -142,6 +146,7 @@ impl KcpParams {
             config,
             key: Psk::new(&tunnel.token).subkey(KEY_CONTEXT),
             carrier: CarrierKind::Udp,
+            icmp_id: 0,
         }
     }
 
@@ -152,6 +157,18 @@ impl KcpParams {
             config,
             key: Psk::new(&tunnel.token).subkey(PAQET_KEY_CONTEXT),
             carrier: CarrierKind::Paqet,
+            icmp_id: 0,
+        }
+    }
+
+    /// `transport = "icmp"`: the same KCP settings and packet format, with a key of its
+    /// own and ICMP echo below the packets. The echo identifier comes from the token.
+    pub fn new_icmp(tunnel: &TunnelConfig, config: KcpConfig) -> Self {
+        Self {
+            config,
+            key: Psk::new(&tunnel.token).subkey(ICMP_KEY_CONTEXT),
+            carrier: CarrierKind::Icmp,
+            icmp_id: crate::transport::icmp::echo_id(tunnel.token.as_bytes()),
         }
     }
 }
@@ -171,6 +188,9 @@ struct ConnSettings {
     datagrams: bool,
     /// The raw IPv4 TCP carrier instead of UDP.
     paqet: bool,
+    /// The ICMP echo carrier instead of UDP, with its echo identifier.
+    icmp: bool,
+    icmp_id: u16,
     protection: Arc<Protection>,
     /// Data and parity shards per FEC group; `None`: FEC off.
     fec: Option<(usize, usize)>,
@@ -188,6 +208,8 @@ impl ConnSettings {
             dscp: tuning.dscp,
             datagrams: params.config.datagrams,
             paqet: params.carrier == CarrierKind::Paqet,
+            icmp: params.carrier == CarrierKind::Icmp,
+            icmp_id: params.icmp_id,
             protection: Arc::new(Protection::new(&params.key)),
             fec: params.config.fec(),
         }
@@ -1288,11 +1310,11 @@ impl KcpDialer {
 
     pub async fn dial(&self) -> io::Result<KcpStream> {
         let mut addresses = tokio::net::lookup_host(&self.remote).await?;
-        let peer = if self.settings.paqet {
+        let peer = if self.settings.paqet || self.settings.icmp {
             addresses.find(|addr| addr.is_ipv4()).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "paqet supports IPv4 only in this phase",
+                    "paqet and icmp support IPv4 only in this phase",
                 )
             })?
         } else {
@@ -1303,6 +1325,9 @@ impl KcpDialer {
         let socket = if self.settings.paqet {
             let (buffer, dscp) = (self.settings.socket_buffer, self.settings.dscp);
             off_runtime(move || PacketSocket::paqet_dial(peer, buffer, dscp)).await?
+        } else if self.settings.icmp {
+            let (buffer, id) = (self.settings.socket_buffer, self.settings.icmp_id);
+            off_runtime(move || PacketSocket::icmp_dial(peer, buffer, id)).await?
         } else {
             PacketSocket::udp_connect(peer, self.settings.socket_buffer, self.settings.dscp).await?
         };
@@ -1337,11 +1362,11 @@ impl Drop for KcpListener {
 impl KcpListener {
     pub async fn bind(addr: &str, params: &KcpParams, tuning: &Tuning) -> io::Result<Self> {
         let mut addresses = tokio::net::lookup_host(addr).await?;
-        let addr = if params.carrier == CarrierKind::Paqet {
+        let addr = if matches!(params.carrier, CarrierKind::Paqet | CarrierKind::Icmp) {
             addresses.find(|addr| addr.is_ipv4()).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "paqet supports IPv4 only in this phase",
+                    "paqet and icmp support IPv4 only in this phase",
                 )
             })?
         } else {
@@ -1353,6 +1378,9 @@ impl KcpListener {
         let socket = if settings.paqet {
             let (buffer, dscp) = (settings.socket_buffer, settings.dscp);
             off_runtime(move || PacketSocket::paqet_listen(addr, buffer, dscp)).await?
+        } else if settings.icmp {
+            let (buffer, id) = (settings.socket_buffer, settings.icmp_id);
+            off_runtime(move || PacketSocket::icmp_listen(addr, buffer, id)).await?
         } else {
             PacketSocket::udp_bind(addr, settings.socket_buffer, settings.dscp)?
         };

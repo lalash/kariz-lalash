@@ -27,6 +27,7 @@ fn agent(kariz_dir: &std::path::Path) -> std::sync::Arc<Agent> {
         release_key: None,
         transport: None,
         listen: None,
+        routes: Vec::new(),
     };
     Agent::new(&kariz_dir.join("agent.toml"), config)
 }

@@ -45,6 +45,10 @@ pub struct JoinCode {
     /// on that port and the next, as a panel's agents port); the panel dials it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l: Option<String>,
+    /// The ways to the panel, in the order the agent tries them (see `wire::Route`); none:
+    /// `p` directly. An agent older than routes ignores them and dials `p`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub r: Vec<crate::wire::Route>,
 }
 
 /// Whether `addr` is an address the agent can listen on: an IP address (or `[v6]`) and a
@@ -160,6 +164,7 @@ mod tests {
             x: None,
             g: None,
             l: None,
+            r: Vec::new(),
         }
     }
 

@@ -1,5 +1,66 @@
 # Changelog
 
+## Unreleased
+
+Private network links say whether they are up, and keep fitting their path. Update the panel,
+then the agents from the panel.
+
+- **Is a link up?** Each server pings the other end of every GRE or VXLAN link across it every
+  five seconds. *Networks* shows a dot on each link (green, red, or dashed when not known) with
+  the round trip or how long it has had no answer, and under a red one which end gets no answer.
+  A link has no handshake, so before this a link that nothing crossed looked as up as one that
+  worked. [Is a link up?](docs/networks.md#is-a-link-up)
+- **A firewall that drops GRE is named.** When a GRE link gets no answer, its server reads its
+  own `iptables`/`ip6tables` `INPUT` chain and, if it looks like it drops GRE, shows the rule
+  and the one to add. Kariz still never changes a firewall itself.
+- **A link's MTU keeps fitting its path.** Every half hour the panel measures the path of every
+  link again and lowers the link in place when the path became smaller (or raises it when two
+  measurements agree that it grew). A link with an MTU set by hand is left alone.
+- API: `GET /api/networks` gives each link `alive_a` and `alive_b`; an agent's health has `links`.
+- **A `gre` transport: a classic kernel GRE tunnel.** For two servers between which GRE passes,
+  the wizard's new `gre` transport has the entry server's kernel forward the ports over a GRE
+  link of a private network (found, or made and tested first), with iptables DNAT and SNAT,
+  MSS clamping and traffic counting. No program carries the traffic. Direct only, IPv4 users,
+  not encrypted; the service on the exit server must listen on `0.0.0.0`. Kariz adds these
+  rules itself (tagged `kariz-gre:NAME`) and removes them with the tunnel.
+  [gre](docs/transports.md#gre)
+- **Ways to the panel: Cloudflare, ArvanCloud, a proxy.** An agent can reach the panel through
+  one of the panel's CDN domains (Settings, Domains; the panel listens behind them on port 2053,
+  with a Let's Encrypt certificate per domain) or a SOCKS5 proxy, as well as directly. Each server
+  has an ordered list (Servers, Ways to the panel): the agent falls back to the next way, moves
+  back when an earlier one works again, checks every way each hour, and the panel shows which way
+  each link came by. *Add server* has cards for each. `kariz-panel agent-routes` changes the list
+  on the server itself. In the core: `[tunnel] proxy` (SOCKS5 for the dialing side) and
+  `[tunnel.tls] cert_dir` (certificates by server name). [Ways to the panel](docs/panel.md#ways-to-the-panel-cloudflare-arvancloud-a-proxy)
+- **Network boost.** *Servers*, **Network boost** on a server turns on BBR, the `fq`
+  queue, larger socket buffers, path MTU probing and no slow start after a pause, for every
+  TCP connection of that server, and puts its old values back when turned off. It is what
+  makes a kernel forward (`gre`) tunnel fast: its services send with the server's default.
+  [Network boost](docs/panel.md#network-boost)
+- **tcpmux (and ws, wss) much faster on a long, lossy path.** Two limits held one stream
+  to about 2 Mbit/s between Iran and Germany. The tunnel's TCP connections now use BBR
+  (`[tuning] tcp_congestion`, `"bbr"` unless set): with cubic, a long-lived mux connection
+  halved its window at every lost packet and kept it small. And a mux stream's window now
+  grows when it is what holds the stream back, from the profile's 256 KiB up to 4 MiB
+  (balanced), where one window per 80 ms round trip capped a stream at 26 Mbit/s. A window
+  set in `[tunnel.mux]` stays fixed. [Configuration](docs/configuration.md)
+- **IPIP and FOU networks.** A private network can now be IPIP (IP protocol 4, only 20 bytes
+  per packet, MTU 1480) or FOU (IPIP inside UDP to one port, 5555 by default, MTU 1472), for a
+  path that drops GRE and IPIP but carries UDP. Neither has a key: two servers have one IPIP or
+  FOU link at most. Both carry IP packets, so the `gre` transport runs over them too: the wizard lists GRE,
+  IPIP and FOU networks, and takes one that already links the two servers. A FOU server opens
+  its port once and closes it with its last link. A link that gets no answer names a firewall
+  rule that drops protocol 4 or the UDP port, as it does for GRE. IPv4 only; both servers need
+  this version. [GRE, IPIP, FOU or VXLAN](docs/networks.md#gre-ipip-fou-or-vxlan)
+- **The benchmark measures every transport, with a live chart.** Every one that gets through is
+  measured for speed (not only the best three): a chart fills in with each one's download and
+  upload while it runs, and a table has every one's download, upload, round trip, jitter, loss,
+  round trip under load and score. A pair with a GRE, IPIP or FOU link has a *Kernel* row too (the `gre`
+  transport). A run takes a minute or two instead of 20 seconds.
+
+Ported in part from BackPack (kernel GRE liveness, its firewall check and path MTU probe) and
+from C-Tunnel (the kernel tunnel's port forwarding rules).
+
 ## 2.8.5 - 2026-11-16
 
 Kariz installs and updates on servers that cannot reach GitHub (servers in Iran, where

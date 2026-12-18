@@ -77,9 +77,17 @@ pub enum TransportKind {
     /// with a Paqet-specific key from the token. Not wire-compatible with upstream
     /// `hanselime/paqet`.
     Paqet,
+    /// KCP packets in ICMP echo requests and replies over a Linux IPv4 raw socket, for a
+    /// path where only ping gets through. IPv4 only, needs root or `CAP_NET_RAW`.
+    Icmp,
     /// All of tcpmux, kcp and ws at once, and the dialing side moves to the one that gets
     /// through when a link stalls (see `auto.rs`). Always multiplexed.
     Auto,
+    /// Kernel GRE, direct mode only: no Kariz connection at all. The two servers already
+    /// share a GRE link of a private network (made by the panel); the entry side forwards
+    /// its ports to the exit side's address on the link with the kernel's NAT (iptables),
+    /// and both sides ping each other across it (see `gre.rs`). Not encrypted. Linux only.
+    Gre,
 }
 
 impl TransportKind {
@@ -92,7 +100,9 @@ impl TransportKind {
             Self::Quic => "quic",
             Self::Kcp => "kcp",
             Self::Paqet => "paqet",
+            Self::Icmp => "icmp",
             Self::Auto => "auto",
+            Self::Gre => "gre",
         }
     }
 
@@ -208,6 +218,9 @@ pub struct TunnelConfig {
     /// They only produce, consume and echo data; they dial nothing.
     #[serde(default = "default_true")]
     pub speedtest: bool,
+    /// Dialing side, over `tcp`, `tcpmux`, `ws` or `wss`: reach the other side through this
+    /// SOCKS5 proxy, `socks5://[user:password@]host:port`.
+    pub proxy: Option<String>,
 }
 
 /// `[control]`: the entry side's local control socket, through which `kariz speedtest`
@@ -481,6 +494,10 @@ pub struct TlsConfig {
     pub cert: Option<PathBuf>,
     /// Listening side: private key (PEM).
     pub key: Option<PathBuf>,
+    /// Listening side: certificates by server name, `<dir>/<name>/fullchain.pem` and
+    /// `privkey.pem` (as certbot keeps them in `/etc/letsencrypt/live`). A client that asks
+    /// for a name with a directory there gets that certificate; any other gets `cert`.
+    pub cert_dir: Option<PathBuf>,
 }
 
 fn default_pool() -> usize {
@@ -544,6 +561,9 @@ pub struct TuningOverrides {
     pub max_conns_per_ip: Option<u32>,
     /// DSCP mark for tunnel sockets and the exit's UDP sockets to targets (unset: none).
     pub dscp: Option<Dscp>,
+    /// TCP congestion control of the tunnel's own TCP connections (tcp, tcpmux, ws, wss),
+    /// such as `"bbr"` or `"cubic"`; `""` leaves the system's. Unset: `"bbr"`.
+    pub tcp_congestion: Option<String>,
 }
 
 /// A DSCP codepoint as written in `[tuning] dscp`: a name (`"ef"`, `"af41"`, `"cs4"`,
@@ -661,6 +681,16 @@ pub struct Tuning {
     /// DSCP codepoint for tunnel sockets and the exit's UDP sockets to targets;
     /// `None` leaves the OS default (0).
     pub dscp: Option<u8>,
+    /// The SOCKS5 proxy the dialing side reaches the other side through (`[tunnel] proxy`).
+    pub proxy: Option<crate::transport::socks::Socks5>,
+    /// TCP congestion control for the tunnel's own TCP connections (Linux), `None` for
+    /// the system's. BBR by default: between Iran and abroad a path loses a packet or
+    /// two in a hundred without being full, and loss-based control (cubic, the usual
+    /// default) halves its window at each one and keeps it small on a long-lived
+    /// connection (one that carries mux most of all), where BBR goes by the bandwidth
+    /// and round trip it measures. If the kernel does not have it, the connection keeps
+    /// the system's.
+    pub tcp_congestion: Option<String>,
 }
 
 /// UDP forwarding limits and buffers (phase 3).
@@ -715,6 +745,8 @@ impl Tuning {
             max_conns_per_ip: None,
             notsent_lowat: None,
             dscp: None,
+            tcp_congestion: Some(DEFAULT_TCP_CONGESTION.to_owned()),
+            proxy: None,
         }
     }
 
@@ -750,6 +782,9 @@ impl Tuning {
         if let Some(d) = &o.dscp {
             self.dscp = d.codepoint();
         }
+        if let Some(v) = &o.tcp_congestion {
+            self.tcp_congestion = (!v.is_empty()).then(|| v.clone());
+        }
         self
     }
 }
@@ -761,6 +796,9 @@ pub struct MuxSettings {
     pub connections: usize,
     pub max_streams: usize,
     pub stream_window: usize,
+    /// What `stream_window` may grow to for a stream that the window holds back (see
+    /// `mux::SessionConfig::max_stream_window`). A window set in `[tunnel.mux]` stays fixed.
+    pub max_stream_window: usize,
     pub max_lifetime: Option<Duration>,
     /// Coalesce queued frames into one record before writing; off means flush every frame.
     pub coalesce: bool,
@@ -804,6 +842,9 @@ impl MuxSettings {
             connections,
             max_streams: MUX_DEFAULT_MAX_STREAMS,
             stream_window,
+            max_stream_window: (stream_window * 16)
+                .min(MAX_GROWN_WINDOW)
+                .max(stream_window),
             max_lifetime: None,
             coalesce: profile != Profile::Gaming,
             ping_interval,
@@ -825,6 +866,7 @@ impl MuxSettings {
         }
         if let Some(v) = o.stream_window {
             self.stream_window = v;
+            self.max_stream_window = v;
         }
         if let Some(v) = o.max_lifetime_secs {
             self.max_lifetime = Some(Duration::from_secs(v));
@@ -849,6 +891,20 @@ impl MuxSettings {
 }
 
 const MUX_CONNECTIONS: std::ops::RangeInclusive<usize> = 1..=64;
+/// The most a stream window grows to on its own: 16 MiB, a full 1.6 Gbit/s over an
+/// 80 ms round trip.
+const MAX_GROWN_WINDOW: usize = 16 * 1024 * 1024;
+/// `[tuning] tcp_congestion` when it is not set.
+pub const DEFAULT_TCP_CONGESTION: &str = "bbr";
+
+/// A congestion control name as the kernel takes it (`TCP_CA_NAME_MAX` is 16 with the
+/// final zero): small letters, digits and `_`.
+fn valid_congestion(name: &str) -> bool {
+    (1..=15).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
 const MUX_MAX_STREAMS: std::ops::RangeInclusive<usize> = 1..=16384;
 /// Streams per tunnel connection by default. A stream is one user connection or UDP flow
 /// and costs nothing until it is used; at the limit new connections wait and then fail,
@@ -940,13 +996,23 @@ impl Config {
         if mux.enabled {
             tuning.notsent_lowat = mux.notsent_lowat;
         }
+        tuning.proxy = self
+            .tunnel
+            .proxy
+            .as_deref()
+            .and_then(crate::transport::socks::Socks5::parse);
         tuning
     }
 
     pub fn mux(&self) -> MuxSettings {
         let tuning = Tuning::for_profile(self.profile).apply(&self.tuning);
-        MuxSettings::for_profile(self.profile, self.tunnel.transport, &tuning)
-            .apply(&self.tunnel.mux)
+        let mut mux = MuxSettings::for_profile(self.profile, self.tunnel.transport, &tuning)
+            .apply(&self.tunnel.mux);
+        // A `gre` tunnel has no Kariz connection to multiplex.
+        if self.tunnel.transport == TransportKind::Gre {
+            mux.enabled = false;
+        }
+        mux
     }
 
     /// Settings that are valid but weaken the tunnel; shown by `kariz check` and at startup.
@@ -969,7 +1035,16 @@ impl Config {
                  100 s (Cloudflare)",
             );
         }
-        if self.forward.iter().any(|f| f.protocol.has_udp()) && !self.mux().enabled {
+        if self.tunnel.transport == TransportKind::Gre {
+            warnings.push(
+                "transport = \"gre\": the kernel forwards the traffic as it is, unencrypted, \
+                 across the GRE link",
+            );
+        }
+        if self.forward.iter().any(|f| f.protocol.has_udp())
+            && !self.mux().enabled
+            && self.tunnel.transport != TransportKind::Gre
+        {
             warnings.push(
                 "UDP is forwarded without mux: every UDP flow uses its own tunnel connection; \
                  enable tunnel.mux (or use tcpmux, ws, wss) for UDP",
@@ -1039,6 +1114,9 @@ impl Config {
             }
             self.validate_paqet_addresses()?;
         }
+        if self.tunnel.transport == TransportKind::Gre {
+            self.validate_gre()?;
+        }
         if self.tunnel.token.trim().len() < 16 {
             bail!("tunnel.token must be at least 16 characters (generate one with `kariz token`)");
         }
@@ -1046,6 +1124,20 @@ impl Config {
             bail!("tunnel.token still has the sample value; generate one with `kariz token`");
         }
 
+        if let Some(proxy) = &self.tunnel.proxy {
+            if crate::transport::socks::Socks5::parse(proxy).is_none() {
+                bail!("tunnel.proxy must be socks5://[user:password@]host:port");
+            }
+            if !matches!(
+                self.tunnel.transport,
+                TransportKind::Tcp | TransportKind::Tcpmux | TransportKind::Ws | TransportKind::Wss
+            ) {
+                bail!("tunnel.proxy works with transport tcp, tcpmux, ws and wss only");
+            }
+            if self.is_acceptor() {
+                bail!("tunnel.proxy belongs on the side that dials (it has tunnel.remote)");
+            }
+        }
         if self.is_acceptor() {
             if self.tunnel.listen.is_none() {
                 bail!(
@@ -1139,6 +1231,18 @@ impl Config {
             );
         }
 
+        if let Some(name) = self
+            .tuning
+            .tcp_congestion
+            .as_deref()
+            .filter(|n| !n.is_empty() && !valid_congestion(n))
+        {
+            bail!(
+                "tuning.tcp_congestion must be the name of a congestion control (bbr, cubic, \
+                 ...), or \"\" for the system's, not {name:?}"
+            );
+        }
+
         self.validate_mux()?;
         self.validate_ws()?;
         self.validate_tls()?;
@@ -1149,6 +1253,87 @@ impl Config {
     /// Paqet is IPv4 only. A listener may be on one address or on every IPv4 one
     /// (`0.0.0.0`), where it answers each flow from the address the flow came to. Names
     /// are resolved at bind time; only literals can be checked here.
+    /// A `gre` tunnel: direct mode, the link addresses as IPv4 literals, and forwards the
+    /// kernel can do (a port to the exit server itself, no PROXY header, no duplicates).
+    fn validate_gre(&self) -> Result<()> {
+        if !cfg!(target_os = "linux") {
+            bail!("transport = \"gre\" is only supported on Linux");
+        }
+        if self.mode != Mode::Direct {
+            bail!("transport = \"gre\" works in mode = \"direct\" only");
+        }
+        let host_v4 = |field: &str, value: Option<&str>| -> Result<std::net::Ipv4Addr> {
+            let value = value.unwrap_or_default();
+            let host = value
+                .rsplit_once(':')
+                .map_or(value, |(h, _)| h)
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            host.parse::<std::net::Ipv4Addr>()
+                .ok()
+                .filter(|a| {
+                    !(a.is_unspecified() || a.is_loopback() || a.is_multicast() || a.is_broadcast())
+                })
+                .with_context(|| {
+                    format!(
+                        "tunnel.{field}: transport = \"gre\" needs the IPv4 address of a side on \
+                     the GRE link (such as 10.77.0.2), not {value:?}"
+                    )
+                })
+        };
+        let peer = match self.role {
+            Role::Entry => host_v4("remote", self.tunnel.remote.as_deref())?,
+            Role::Exit => host_v4("listen", self.tunnel.listen.as_deref())?,
+        };
+        if self.tunnel.ws.is_some()
+            || self.tunnel.tls.is_some()
+            || self.tunnel.quic.is_some()
+            || self.tunnel.kcp.is_some()
+        {
+            bail!("transport = \"gre\" takes no [tunnel.ws], [tunnel.tls], [tunnel.quic] or [tunnel.kcp]");
+        }
+        for f in &self.forward {
+            let listen = parse_socket_addr(&f.listen).with_context(|| {
+                format!(
+                    "forward {}: transport = \"gre\" needs ADDRESS:PORT",
+                    f.listen
+                )
+            })?;
+            if !listen.ip().is_unspecified() && !listen.is_ipv4() {
+                bail!(
+                    "forward {}: transport = \"gre\" forwards IPv4 users only (the kernel's \
+                     IPv4 NAT); listen on 0.0.0.0 or an IPv4 address",
+                    f.listen
+                );
+            }
+            let target = parse_socket_addr(&f.target).with_context(|| {
+                format!(
+                    "forward {}: target {} is not ADDRESS:PORT",
+                    f.listen, f.target
+                )
+            })?;
+            let here = target.ip().is_loopback()
+                || target.ip().is_unspecified()
+                || target.ip() == std::net::IpAddr::V4(peer);
+            if !here {
+                bail!(
+                    "forward {}: transport = \"gre\" forwards to the exit server itself; the \
+                     target is 127.0.0.1:PORT (or the exit side's link address), not {}",
+                    f.listen,
+                    f.target
+                );
+            }
+            if f.proxy_protocol.is_some() || f.duplicate.is_some() {
+                bail!(
+                    "forward {}: transport = \"gre\" cannot send PROXY headers or duplicate \
+                     packets (the kernel forwards them as they are)",
+                    f.listen
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn validate_paqet_addresses(&self) -> Result<()> {
         if let Some(addr) = self.tunnel.listen.as_deref().and_then(parse_socket_addr) {
             if addr.is_ipv6() {
@@ -1926,6 +2111,56 @@ path = \"/x\""
         ))
         .unwrap();
         assert!(quic.warnings().iter().any(|w| w.contains("QUIC")));
+    }
+
+    #[test]
+    fn a_proxy_is_for_the_dialing_side_of_a_tcp_based_transport() {
+        let proxy = "proxy = \"socks5://u:p@127.0.0.1:1080\"\n";
+        let c = Config::parse(&with_transport("entry", "tcpmux", proxy)).unwrap();
+        assert_eq!(
+            c.tuning().proxy.map(|p| p.addr),
+            Some("127.0.0.1:1080".to_owned())
+        );
+        assert!(Config::parse(&with_transport("entry", "wss", proxy)).is_ok());
+        let err = parse_err(&with_transport("entry", "kcp", proxy));
+        assert!(err.contains("tcp, tcpmux, ws and wss"), "{err}");
+        let err = parse_err(&with_transport("exit", "tcpmux", proxy));
+        assert!(err.contains("side that dials"), "{err}");
+        let err = parse_err(&with_transport("entry", "tcp", "proxy = \"http://x:1\"\n"));
+        assert!(err.contains("socks5://"), "{err}");
+    }
+
+    #[test]
+    fn tunnel_tcp_connections_use_bbr_unless_told_otherwise() {
+        let with = |value: &str| format!("{}[tuning]\ntcp_congestion = {value}\n", entry_reverse());
+        let plain = Config::parse(&entry_reverse()).unwrap();
+        assert_eq!(plain.tuning().tcp_congestion.as_deref(), Some("bbr"));
+        let cubic = Config::parse(&with("\"cubic\"")).unwrap();
+        assert_eq!(cubic.tuning().tcp_congestion.as_deref(), Some("cubic"));
+        let system = Config::parse(&with("\"\"")).unwrap();
+        assert_eq!(system.tuning().tcp_congestion, None);
+        for bad in ["\"BBR\"", "\"bbr;\"", "\"a-very-long-name-x\""] {
+            let err = parse_err(&with(bad));
+            assert!(err.contains("tcp_congestion"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_mux_window_grows_sixteen_fold_at_most_unless_it_is_set() {
+        let c = Config::parse(&with_transport("entry", "tcpmux", "")).unwrap();
+        let m = c.mux();
+        assert_eq!(
+            (m.stream_window, m.max_stream_window),
+            (256 * 1024, 4 * 1024 * 1024)
+        );
+        let set = Config::parse(&with_transport(
+            "entry",
+            "tcpmux",
+            "[tunnel.mux]\nstream_window = 524288",
+        ))
+        .unwrap();
+        let m = set.mux();
+        assert_eq!((m.stream_window, m.max_stream_window), (524288, 524288));
     }
 
     #[test]

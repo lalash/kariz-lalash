@@ -233,6 +233,7 @@ async fn an_enrollment_cut_short_is_finished_later_with_the_same_identity() {
         hostname: "h".into(),
         version: "1".into(),
         arch: "x".into(),
+        probe: false,
     };
 
     // The Enroll arrives, but its answer never gets back.
@@ -263,6 +264,7 @@ async fn an_enrollment_cut_short_is_finished_later_with_the_same_identity() {
         hostname: "h".into(),
         version: "1".into(),
         arch: "x".into(),
+        probe: false,
     };
     tokio::spawn({
         let (addr, token) = (addr.clone(), token.clone());

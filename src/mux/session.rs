@@ -72,6 +72,11 @@ struct Stream {
     recv_buffered: usize,
     /// Credit granted to the peer and not used yet.
     recv_credit: u64,
+    /// The receive window now; 0 until the first credit is handed back (then the
+    /// session's `stream_window`). It grows, see [`next_window`].
+    window: u64,
+    /// When credit was last handed back.
+    last_update: Option<Instant>,
     recv_fin: bool,
     read_waker: Option<Waker>,
 
@@ -109,6 +114,8 @@ impl Stream {
             recv: VecDeque::new(),
             recv_buffered: 0,
             recv_credit: INITIAL_WINDOW,
+            window: 0,
+            last_update: None,
             recv_fin: false,
             read_waker: None,
             syn: None,
@@ -501,6 +508,27 @@ impl Shared {
             }
         }
         Ok(())
+    }
+}
+
+/// The window a stream should have after handing back credit: twice `window` (at most
+/// `max`) when the previous update was less than two round trips ago, else `window`.
+///
+/// Credit goes back each time the reader has taken half a window. When that happens
+/// within two round trips, data arrives at least a quarter window per round trip: the
+/// sender may well be waiting for credit, the window and not the path setting the
+/// speed (on a long path, 256 KiB per 80 ms round trip is 26 Mbit/s at most). A reader
+/// that falls behind takes longer, so a stream whose consumer is slow keeps its window
+/// and what may queue for it. Without a round trip measured yet the window stays.
+pub(crate) fn next_window(
+    window: u64,
+    max: u64,
+    since_last_update: Option<Duration>,
+    rtt: Option<Duration>,
+) -> u64 {
+    match (since_last_update, rtt) {
+        (Some(since), Some(rtt)) if window < max && since < rtt * 2 => (window * 2).min(max),
+        _ => window,
     }
 }
 
@@ -1043,17 +1071,38 @@ impl Drop for MuxStream {
 }
 
 impl MuxStream {
-    /// Hands the peer credit back after the reader consumed data, if due.
+    /// Hands the peer credit back after the reader consumed data, if due, and grows the
+    /// stream's window when it is what holds the stream back ([`next_window`]).
     fn consumed(&self, st: MutexGuard<'_, State>) {
         let mut st = st;
-        let window = self.shared.config.stream_window as u64;
+        let config = &self.shared.config;
+        let base = config.stream_window as u64;
+        let max = (config.max_stream_window as u64).max(base);
         let State {
-            streams, control, ..
+            streams,
+            control,
+            srtt,
+            ..
         } = &mut *st;
         let Some(s) = streams.get_mut(&self.id) else {
             return;
         };
-        if let Some(inc) = s.window_update(window) {
+        if s.window == 0 {
+            s.window = base;
+        }
+        if let Some(mut inc) = s.window_update(s.window) {
+            let now = Instant::now();
+            let since = s.last_update.map(|t| now.saturating_duration_since(t));
+            let grown = next_window(s.window, max, since, *srtt);
+            if grown > s.window {
+                // The extra credit goes out with this update: the peer may have that much
+                // more in flight at once from now on.
+                let extra = (grown - s.window).min(u32::MAX as u64 - inc as u64);
+                s.window += extra;
+                s.recv_credit += extra;
+                inc += extra as u32;
+            }
+            s.last_update = Some(now);
             frame::put(control, FrameType::Window, self.id, &inc.to_be_bytes());
             drop(st);
             self.shared.writer.notify_one();

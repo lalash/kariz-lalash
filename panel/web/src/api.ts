@@ -73,6 +73,44 @@ export interface Health {
   load1: number | null;
   /** IPv4 networks the server already routes. */
   routes?: string[];
+  /** The way the agent's link to the panel came by now (`direct/tcpmux`, `cloudflare (cdn.example.com)`). */
+  via?: string | null;
+  /** The last check of each of its ways to the panel. */
+  route_checks?: RouteCheck[];
+}
+
+/** How an agent reaches the panel. */
+export type RouteKind = "direct" | "cloudflare" | "arvan" | "proxy";
+
+/** One way of a server's list, as the panel keeps it. */
+export interface RouteSpec {
+  kind: RouteKind;
+  on: boolean;
+  /** A CDN way: the id of one of the panel's domains. */
+  domain?: string;
+  /** A proxy way: socks5://[user:password@]host:port */
+  proxy?: string;
+}
+
+/** Whether one way to the panel got through when the agent last tried it. */
+export interface RouteCheck {
+  route: string;
+  kind: RouteKind;
+  ok: boolean;
+  ms?: number;
+  error?: string;
+  ago: number;
+}
+
+/** One of the panel's domains on a CDN. */
+export interface Domain {
+  id: string;
+  name: string;
+  kind: "cloudflare" | "arvan";
+  clean_ip: string;
+  port: number;
+  created: number;
+  cert: boolean;
 }
 
 /** The entry side's health probe (2.4): a connection made the way a user's is, to the target. */
@@ -233,14 +271,41 @@ export interface SpeedPoll {
 /** How an agent reaches the panel: `auto` tries every transport in turn. */
 export type LinkTransport = "auto" | "tcpmux" | "kcp" | "wss" | "quic";
 
+/** One kernel setting of a server's network boost: what it is now, what the boost sets, and what it was before. */
+export interface BoostSetting {
+  key: string;
+  now?: string | null;
+  boosted: string;
+  before?: string | null;
+}
+
+/** A server's network boost (BBR, fq and larger buffers for the whole server). */
+export interface BoostState {
+  on: boolean;
+  settings: BoostSetting[];
+  bbr: boolean;
+  elsewhere: string[];
+  error?: string | null;
+}
+
 /** How a private network's links are made. */
-export type LinkKind = "gre" | "vxlan";
+export type LinkKind = "gre" | "vxlan" | "ipip" | "fou";
 
-/** Whether a benchmark path goes across a private network link (GRE or VXLAN). */
-export const isPrivatePath = (path: string) => path === "gre" || path === "vxlan";
+/** Whether a benchmark path goes across a private network link (GRE, IPIP, FOU or VXLAN). */
+export const isPrivatePath = (path: string) => path === "gre" || path === "vxlan" || path === "ipip" || path === "fou";
 
-/** "GRE" or "VXLAN", as a label. */
-export const kindLabel = (kind: LinkKind | undefined) => (kind === "vxlan" ? "VXLAN" : "GRE");
+/** "GRE", "VXLAN", "IPIP" or "FOU", as a label. */
+export const kindLabel = (kind: LinkKind | string | undefined) =>
+  kind === "vxlan" ? "VXLAN" : kind === "ipip" ? "IPIP" : kind === "fou" ? "FOU" : "GRE";
+
+/** Whether a link kind carries IP packets, so the kernel forward transport can run over it. */
+export const routedKind = (kind: LinkKind | undefined) => kind !== "vxlan";
+
+/** Whether a link kind may run between IPv6 addresses. */
+export const v6Kind = (kind: LinkKind | undefined) => kind !== "ipip" && kind !== "fou";
+
+/** Whether a link kind takes a UDP port, and the port it takes unless told otherwise. */
+export const portOf = (kind: LinkKind | undefined): number | null => (kind === "vxlan" ? 4789 : kind === "fou" ? 5555 : null);
 
 /** The panel's address on a private (GRE or VXLAN) network link to another server: what that server's agent can dial. */
 export interface GreAddr {
@@ -553,6 +618,23 @@ export interface Link {
   mtu_how: "" | "measured" | "set";
   /** It runs between its servers' IPv6 addresses (ip6gre, or VXLAN over IPv6). */
   ipv6?: boolean;
+  /** What server `a` (and `b`) says about the far end: whether its pings across the link are answered. Null when that server is offline or older than 2.9. */
+  alive_a?: LinkAlive | null;
+  alive_b?: LinkAlive | null;
+}
+
+/** One end's watch of a link: a GRE or VXLAN link has no handshake, so the far end is pinged across it every few seconds. */
+export interface LinkAlive {
+  name: string;
+  /** The far end answered within the last 15 seconds. */
+  alive: boolean;
+  rtt_ms?: number;
+  /** Seconds since the last answer; left out when none came yet. */
+  silent_secs?: number;
+  /** Watched for 30 seconds and not one answer. */
+  never?: boolean;
+  /** What on that server looks to be in the way (its firewall drops GRE), with the rule to add. */
+  hint?: string;
 }
 
 /** A link's MTU after a change: `path` is what was measured; `later` get it when they connect. */
@@ -655,8 +737,15 @@ export const api = {
   /** `tunnel_meta`: the names tunnels are shown by and their places, by tunnel name (missing from an older panel). */
   servers: () => call<{ servers: ServerInfo[]; agents: boolean; tunnel_meta?: Record<string, TunnelMeta> }>("GET", "servers"),
   /** With `port`, the server gets an agents port of its own (and is listed now, waiting for its agent). */
-  joinCode: (name: string | undefined, host: string, transport: LinkTransport, port?: number) =>
-    call<{ code: string; valid_for: number; id?: string; name?: string; port?: number }>("POST", "servers/join-code", { name, host, transport, port }),
+  joinCode: (name: string | undefined, host: string, transport: LinkTransport, port?: number, route?: { route: RouteKind; domain?: string; proxy?: string }) =>
+    call<{ code: string; valid_for: number; id?: string; name?: string; port?: number }>("POST", "servers/join-code", { name, host, transport, port, ...route }),
+  domains: () => call<{ domains: Domain[]; cdn_port: number; cloudflare_ports: number[]; agents_on: boolean }>("GET", "domains"),
+  addDomain: (name: string, kind: string, clean_ip: string, port: number) => call<Domain>("POST", "domains", { name, kind, clean_ip, port }),
+  deleteDomain: (id: string) => call<object>("POST", "domains/delete", { id }),
+  domainCert: (id: string, email?: string) => call<{ ok: boolean; error?: string }>("POST", "domains/cert", { id, email }),
+  routes: (server: string) => call<{ list: RouteSpec[]; domains: Domain[] }>("GET", `servers/routes?server=${encodeURIComponent(server)}`),
+  setRoutes: (server: string, list: RouteSpec[]) => call<{ sent: boolean; error?: string }>("POST", "servers/routes", { server, list }),
+  checkRoutes: (server: string) => call<{ checks: RouteCheck[] }>("POST", "servers/routes/check", { server }),
   panelAddresses: () => call<PanelAddresses>("GET", "servers/panel-addresses"),
   /** With `port`, the server's agent dials an agents port of its own across the link. */
   joinGre: (name: string | undefined, ip: string, network: string | undefined, transport: LinkTransport, kind: LinkKind = "gre", port?: number) =>
@@ -727,6 +816,8 @@ export const api = {
   setLinkMtu: (id: string, choice: { measure: true } | { mtu: number }) => call<MtuSet>("POST", "networks/links/mtu", { id, ...choice }),
   /** `v6`: the IPv6 address for links over IPv6 (else the address of IPv4 links). Empty: back to the one it is known by. */
   setAddress: (id: string, addr: string, v6 = false) => call<object>("POST", "servers/address", { id, addr, v6 }),
+  boost: (server: string) => call<BoostState>("GET", `servers/boost?server=${encodeURIComponent(server)}`),
+  setBoost: (server: string, on: boolean) => call<BoostState>("POST", "servers/boost", { server, on }),
   update: () => call<UpdateStatus>("GET", "update"),
   checkUpdate: () => call<UpdateStatus>("POST", "update/check", {}),
   updateSettings: (body: { channel?: "stable" | "beta"; auto?: boolean }) => call<UpdateStatus>("POST", "update/settings", body),

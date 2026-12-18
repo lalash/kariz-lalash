@@ -1,16 +1,35 @@
 import { Fragment, useEffect, useState } from "react";
-import { ApiError, api, kindLabel } from "./api";
-import type { Link, LinkKind, Network, ServerInfo } from "./api";
+import { ApiError, api, kindLabel, portOf, v6Kind } from "./api";
+import type { Link, LinkAlive, LinkKind, Network, ServerInfo } from "./api";
 import { Checklist, describeError, useOp } from "./ops";
 import { useApp } from "./store";
 import { Card, Dialog, Empty, Icon, Seg } from "./ui";
 
-/** VXLAN's usual UDP port. */
-const VXLAN_PORT = 4789;
-
-/** A network's kind as a short tag: `GRE`, `VXLAN · UDP 4789`, and `· IPv6` for one over IPv6. */
+/** A network's kind as a short tag: `GRE`, `IPIP`, `VXLAN · UDP 4789`, `FOU · UDP 5555`, and `· IPv6` for one over IPv6. */
 export function kindTag(n: { kind?: LinkKind; port?: number; ipv6?: boolean }): string {
-  return (n.kind === "vxlan" ? `VXLAN · UDP ${n.port || VXLAN_PORT}` : "GRE") + (n.ipv6 ? " · IPv6" : "");
+  const usual = portOf(n.kind);
+  return kindLabel(n.kind) + (usual !== null ? ` · UDP ${n.port || usual}` : "") + (n.ipv6 ? " · IPv6" : "");
+}
+
+/**
+ * A link's state from what its two ends say (each pings the other across it): `up` when every end that says gets
+ * answers, `down` when one does not, `unknown` when neither says (offline, or an agent older than 2.9).
+ */
+export function linkState(l: Pick<Link, "alive_a" | "alive_b">): "up" | "down" | "unknown" {
+  const ends = [l.alive_a, l.alive_b].filter((e): e is LinkAlive => !!e);
+  if (!ends.length) return "unknown";
+  return ends.every((e) => e.alive) ? "up" : "down";
+}
+
+type T = (k: string, v?: Record<string, string | number>) => string;
+
+/** What one end (`who`) says about the far end of a link, in a line. */
+export function endText(t: T, num: (n: number, decimals?: number) => string, who: string, e: LinkAlive | null | undefined): string {
+  if (!e) return t("net.alive.unknown", { who });
+  if (e.alive) return e.rtt_ms != null ? t("net.alive.up", { who, ms: num(e.rtt_ms, 1) }) : t("net.alive.upNoRtt", { who });
+  if (e.never) return t("net.alive.never", { who });
+  if (e.silent_secs != null) return t("net.alive.silent", { who, s: num(e.silent_secs) });
+  return t("net.alive.waiting", { who });
 }
 
 /** The IPv6 address a server's end of a link over IPv6 is made with, if the panel knows one. */
@@ -89,17 +108,24 @@ function NewNetwork({ onClose, servers }: { onClose: () => void; servers: Server
   const used = servers.flatMap((s) => s.health?.routes ?? []);
   const free = (c: string) => !used.some((r) => overlaps(c, r));
   const [cidr, setCidr] = useState<string>(POOLS.find(free) ?? POOLS[0]);
-  const [kind, setKind] = useState<LinkKind>("gre");
-  const [port, setPort] = useState(String(VXLAN_PORT));
+  const [kind, setKindRaw] = useState<LinkKind>("gre");
+  const [port, setPort] = useState("");
   const [ipv6, setIpv6] = useState(false);
   const [error, setError] = useState("");
   const names = new Map(servers.map((s) => [s.id, s.name]));
+  const usualPort = portOf(kind);
+  // A kind with a port starts from its usual one; IPIP and FOU run over IPv4 only.
+  const setKind = (k: LinkKind) => {
+    setKindRaw(k);
+    setPort(String(portOf(k) ?? ""));
+    if (!v6Kind(k)) setIpv6(false);
+  };
   const portNum = Number(port.trim());
-  const portOk = kind === "gre" || (/^\d{1,5}$/.test(port.trim()) && portNum >= 1 && portNum <= 65535);
+  const portOk = usualPort === null || (/^\d{1,5}$/.test(port.trim()) && portNum >= 1 && portNum <= 65535);
   const make = async () => {
     setError("");
     try {
-      await api.createNetwork(name.trim(), cidr.trim(), kind, kind === "vxlan" ? portNum : undefined, ipv6);
+      await api.createNetwork(name.trim(), cidr.trim(), kind, usualPort !== null ? portNum : undefined, v6Kind(kind) && ipv6);
       onClose();
     } catch (e) {
       setError(e instanceof ApiError ? describeError(t, e.code, names) : String(e));
@@ -127,18 +153,20 @@ function NewNetwork({ onClose, servers }: { onClose: () => void; servers: Server
           value={kind}
           options={[
             ["gre", "GRE"],
+            ["ipip", "IPIP"],
+            ["fou", "FOU"],
             ["vxlan", "VXLAN"],
           ]}
           onChange={setKind}
         />
-        <span className="help">{t(kind === "vxlan" ? "net.kind.vxlan" : "net.kind.gre")}</span>
+        <span className="help">{t(`net.kind.${kind}`)}</span>
       </div>
-      <FamilyField value={ipv6} onChange={setIpv6} servers={servers} />
-      {kind === "vxlan" && (
+      {v6Kind(kind) ? <FamilyField value={ipv6} onChange={setIpv6} servers={servers} /> : <p className="help small">{t("net.v4only")}</p>}
+      {usualPort !== null && (
         <div className="field">
           <label htmlFor="nn-port">{t("net.port")}</label>
           <input className="text mono" id="nn-port" dir="ltr" inputMode="numeric" value={port} onChange={(e) => setPort(e.target.value)} />
-          <span className="help">{t("net.portHelp")}</span>
+          <span className="help">{t(kind === "fou" ? "net.portHelpFou" : "net.portHelp")}</span>
           {!portOk && <span className="err">{t("net.portBad")}</span>}
         </div>
       )}
@@ -266,9 +294,10 @@ function AddLinks({ network, servers, onClose }: { network: Network; servers: Se
   );
 }
 
-/** The bytes a link of this kind adds to every packet (GRE with its key, or VXLAN). */
+/** The bytes a link of this kind adds to every packet (GRE with its key, IPIP, FOU: IPIP and UDP, or VXLAN). */
 function overhead(l: Link): number {
-  return (l.kind === "vxlan" ? 50 : 28) + (l.ipv6 ? 20 : 0);
+  const v4 = l.kind === "vxlan" ? 50 : l.kind === "ipip" ? 20 : 28;
+  return v4 + (l.ipv6 ? 20 : 0);
 }
 
 /** The MTU a link's interfaces have: its own, or the most a 1500-byte path allows. */
@@ -683,44 +712,66 @@ export function NetworksPage({ servers, onChanged, onOpenTunnel }: { servers: Se
                   </tr>
                 </thead>
                 <tbody>
-                  {mine.map((l) => (
-                    <tr key={l.id}>
-                      <td className="lk-route">
-                        {name(l.a)} <span className="muted">↔</span> {name(l.b)}
-                        {l.ipv6 !== !!n.ipv6 && (
-                          <>
-                            {" "}
-                            <span className="tag">{l.ipv6 ? "IPv6" : "IPv4"}</span>
-                          </>
-                        )}
-                      </td>
-                      <td className="lk-addrs" data-label={t("net.addrs")}>
-                        <span className="mono" dir="ltr">
-                          {l.addr_a} · {l.addr_b}
-                        </span>
-                      </td>
-                      <td className="mono hide-sm" dir="ltr">
-                        {l.kind === "vxlan" ? `VNI ${l.gre_key}` : l.gre_key} · {l.ifname}
-                      </td>
-                      <td className="lk-mtu" data-label={t("net.mtu")}>
-                        <button className="mtu-btn" type="button" aria-label={t("net.mtuTitle", { a: name(l.a), b: name(l.b) })} onClick={() => setFitting(l)}>
+                  {mine.map((l) => {
+                    const state = linkState(l);
+                    const ends = [endText(t, num, name(l.a), l.alive_a), endText(t, num, name(l.b), l.alive_b)];
+                    const hints = [l.alive_a?.hint, l.alive_b?.hint].filter((h): h is string => !!h);
+                    return (
+                      <tr key={l.id}>
+                        <td className="lk-route">
+                          <span
+                            className={`dot ${state === "unknown" ? "off" : state}`}
+                            role="img"
+                            aria-label={`${t(`net.alive.${state}State`)}: ${ends.join(" · ")}`}
+                            title={ends.join("\n")}
+                          />{" "}
+                          {name(l.a)} <span className="muted">↔</span> {name(l.b)}
+                          {l.ipv6 !== !!n.ipv6 && (
+                            <>
+                              {" "}
+                              <span className="tag">{l.ipv6 ? "IPv6" : "IPv4"}</span>
+                            </>
+                          )}
+                          {state === "down" && (
+                            <div className="lk-down small">
+                              <span className="muted">{ends.join(" · ")}</span>
+                              {hints.map((h) => (
+                                <span key={h} className="lk-hint mono" dir="ltr">
+                                  {h}
+                                </span>
+                              ))}
+                              {!hints.length && <span className="muted">{t(l.kind === "vxlan" ? "net.alive.whyVxlan" : l.kind === "ipip" ? "net.alive.whyIpip" : l.kind === "fou" ? "net.alive.whyFou" : "net.alive.whyGre")}</span>}
+                            </div>
+                          )}
+                        </td>
+                        <td className="lk-addrs" data-label={t("net.addrs")}>
                           <span className="mono" dir="ltr">
-                            {num(linkMtu(l))}
+                            {l.addr_a} · {l.addr_b}
                           </span>
-                          {l.mtu_how && <span className="muted small">{t(`net.mtuHow.${l.mtu_how}`)}</span>}
-                          <Icon name="edit" size={14} />
-                        </button>
-                      </td>
-                      <td className="link-acts">
-                        <button className="btn btn-ghost btn-sm" type="button" onClick={() => setMoving(l)}>
-                          {t(l.ipv6 ? "net.to4" : "net.to6")}
-                        </button>
-                        <button className="btn btn-ghost btn-sm" type="button" onClick={() => setDoomed({ link: l })}>
-                          {t("tun.delete")}
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                        </td>
+                        <td className="mono hide-sm" dir="ltr">
+                          {l.kind === "vxlan" ? `VNI ${l.gre_key} · ` : l.kind === "ipip" || l.kind === "fou" ? "" : `${l.gre_key} · `}{l.ifname}
+                        </td>
+                        <td className="lk-mtu" data-label={t("net.mtu")}>
+                          <button className="mtu-btn" type="button" aria-label={t("net.mtuTitle", { a: name(l.a), b: name(l.b) })} onClick={() => setFitting(l)}>
+                            <span className="mono" dir="ltr">
+                              {num(linkMtu(l))}
+                            </span>
+                            {l.mtu_how && <span className="muted small">{t(`net.mtuHow.${l.mtu_how}`)}</span>}
+                            <Icon name="edit" size={14} />
+                          </button>
+                        </td>
+                        <td className="link-acts">
+                          <button className="btn btn-ghost btn-sm" type="button" onClick={() => setMoving(l)}>
+                            {t(l.ipv6 ? "net.to4" : "net.to6")}
+                          </button>
+                          <button className="btn btn-ghost btn-sm" type="button" onClick={() => setDoomed({ link: l })}>
+                            {t("tun.delete")}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             )}

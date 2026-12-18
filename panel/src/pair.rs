@@ -199,6 +199,108 @@ impl PairRequest {
         self.transport == "paqet"
     }
 
+    /// The network a `gre` tunnel runs over, when there is one to take: the one asked for,
+    /// else a GRE, IPIP or FOU network that already links the two servers, else the first
+    /// GRE network, else the first IPIP or FOU one. Errors: `no_such_network`,
+    /// `gre_network_kind` (the network asked for is VXLAN).
+    fn gre_network(&self, hub: &Hub) -> Result<Option<crate::networks::Network>> {
+        use crate::wire::LinkKind;
+        let nets = hub.networks.networks()?;
+        let net = match &self.network {
+            Some(id) => Some(
+                nets.iter()
+                    .find(|n| &n.id == id)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("no_such_network"))?,
+            ),
+            None => {
+                let links = hub.networks.links(None)?;
+                let joins = |n: &&crate::networks::Network| {
+                    links.iter().any(|l| {
+                        l.network == n.id
+                            && ((l.a == self.entry && l.b == self.exit)
+                                || (l.a == self.exit && l.b == self.entry))
+                    })
+                };
+                let routed = || nets.iter().filter(|n| n.kind.routed());
+                routed()
+                    .find(joins)
+                    .or_else(|| nets.iter().find(|n| n.kind == LinkKind::Gre))
+                    .or_else(|| routed().next())
+                    .cloned()
+            }
+        };
+        if net.as_ref().is_some_and(|n| !n.kind.routed()) {
+            bail!("gre_network_kind");
+        }
+        Ok(net)
+    }
+
+    /// A `gre` tunnel is carried by the kernel (the core's `gre.rs`): the entry server
+    /// forwards its ports with NAT over the link between the two servers. It always runs
+    /// over a GRE, IPIP or FOU network ([`Self::gre_network`]), else a new GRE one
+    /// (`kariz`). Nothing of a Kariz connection is written (cipher, mux, pool...): the core
+    /// takes none of it there. Errors: `gre_network_kind` (the network asked for is VXLAN).
+    fn fit_gre(&mut self, hub: &Hub) -> Result<()> {
+        if self.transport != "gre" {
+            return Ok(());
+        }
+        let id = match self.gre_network(hub)? {
+            Some(n) => n.id,
+            None => hub.network_for_join(None, crate::wire::LinkKind::Gre)?,
+        };
+        self.network = Some(id);
+        self.drop_kariz_settings();
+        Ok(())
+    }
+
+    /// What a `gre` tunnel does not write: nothing of a Kariz connection.
+    fn drop_kariz_settings(&mut self) {
+        self.encryption = None;
+        self.mux = None;
+        self.pool = None;
+        self.quic_obfs = false;
+        self.ws_path = None;
+        self.ws_host = None;
+        self.tls_sni = None;
+        self.tls_cert = None;
+        self.tls_key = None;
+        self.tls_host = None;
+        self.max_conns_per_ip = None;
+        self.udp_max_flows = None;
+    }
+
+    /// For the check of a `gre` tunnel, which makes nothing: the addresses it will have on
+    /// the link between its servers. Its network is the one [`Self::fit_gre`] picks, without
+    /// making one; when the two servers have no link in it yet, the link is made with the
+    /// tunnel, and a stand-in address of the same form is checked. Errors:
+    /// `gre_network_kind`.
+    fn fit_gre_for_check(&mut self, hub: &Hub) -> Result<()> {
+        if self.transport != "gre" {
+            return Ok(());
+        }
+        let net = self.gre_network(hub)?;
+        let link = match net {
+            Some(n) => hub.networks.links(Some(&n.id))?.into_iter().find(|l| {
+                (l.a == self.entry && l.b == self.exit) || (l.a == self.exit && l.b == self.entry)
+            }),
+            None => None,
+        };
+        let acceptor = self.acceptor_first()[0].to_owned();
+        let endpoint = match link {
+            Some(l) => crate::netops::tunnel_endpoint(&l, &acceptor, &self.listen),
+            None => format!(
+                "10.255.255.2:{}",
+                self.listen.rsplit(':').next().unwrap_or("0")
+            ),
+        };
+        self.listen = endpoint.clone();
+        self.dial = endpoint;
+        self.network = None;
+        self.drop_kariz_settings();
+        Ok(())
+    }
+
     /// A Paqet tunnel listens on every IPv4 address (`0.0.0.0`), as the other transports
     /// do. Its listening agent knows that from [`PAQET_ANY_SINCE`]; an older one gets
     /// its own IPv4 address instead (the one its route to the internet leaves from, as
@@ -392,6 +494,16 @@ impl PairRequest {
         }
         if self.udp_flows().is_some_and(|v| v > 65536) {
             bail!("bad_udp_flows");
+        }
+        // The kernel forwards a gre tunnel's packets as they are: there is no dialing side
+        // to choose, and no Kariz connection to start with a PROXY header.
+        if self.transport == "gre" {
+            if self.mode != "direct" {
+                bail!("gre_direct");
+            }
+            if self.proxy_version().is_some() {
+                bail!("gre_proxy");
+            }
         }
         Ok(())
     }
@@ -656,6 +768,7 @@ pub async fn check_with_kcp(
     req.require_new_enough(hub)?;
     let mut req = req.clone();
     req.fit_paqet_listen(hub)?;
+    req.fit_gre_for_check(hub)?;
     let (entry, exit) = req.specs_with_kcp(None, None, kcp);
     let a = hub
         .ask_as(&req.entry, &Request::TunnelCheck { spec: entry })
@@ -788,6 +901,7 @@ pub fn create_with_kcp(
     validate_kcp(&req.transport, kcp.as_ref())?;
     req.require_new_enough(hub)?;
     req.fit_paqet_listen(hub)?;
+    req.fit_gre(hub)?;
     let id = hub.ops.begin("create", &req.name)?;
     let hub = hub.clone();
     let op = id.clone();
@@ -1009,6 +1123,7 @@ pub fn edit_with_kcp(hub: &Arc<Hub>, mut req: PairRequest, kcp: Option<KcpSpec>)
     validate_kcp(&req.transport, kcp.as_ref())?;
     req.require_new_enough(hub)?;
     req.fit_paqet_listen(hub)?;
+    req.fit_gre(hub)?;
     let old = place(hub, &req.name)?.sides;
     let (_, moved) = moves(&old, &req);
     if moved {
@@ -1567,6 +1682,143 @@ pub async fn speedtest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gre_request() -> PairRequest {
+        PairRequest {
+            name: "g".into(),
+            entry: "a".into(),
+            exit: "b".into(),
+            mode: "direct".into(),
+            transport: "gre".into(),
+            profile: None,
+            listen: "0.0.0.0:3080".into(),
+            dial: ":3080".into(),
+            pool: Some(4),
+            ws_path: None,
+            ws_host: None,
+            tls_sni: None,
+            mux: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_host: None,
+            encryption: Some("aes-256-gcm".into()),
+            quic_obfs: false,
+            max_conns_per_ip: Some(10),
+            udp_max_flows: None,
+            proxy_protocol: None,
+            forwards: Vec::new(),
+            rotate: false,
+            network: None,
+        }
+    }
+
+    #[test]
+    fn a_gre_tunnel_is_direct_and_sends_no_proxy_header() {
+        gre_request().validate().unwrap();
+        let reverse = PairRequest {
+            mode: "reverse".into(),
+            ..gre_request()
+        };
+        assert_eq!(reverse.validate().unwrap_err().to_string(), "gre_direct");
+        let proxy = PairRequest {
+            proxy_protocol: Some("v2".into()),
+            ..gre_request()
+        };
+        assert_eq!(proxy.validate().unwrap_err().to_string(), "gre_proxy");
+        // "off" is no header.
+        PairRequest {
+            proxy_protocol: Some("off".into()),
+            ..gre_request()
+        }
+        .validate()
+        .unwrap();
+    }
+
+    #[test]
+    fn a_gre_tunnel_is_checked_with_its_link_addresses_and_the_check_makes_nothing() {
+        let hub = Hub::new(
+            crate::db::Db::in_memory().unwrap(),
+            std::env::temp_dir().join("kariz-none"),
+        );
+        // No network yet: a stand-in link address, and no network is made.
+        let mut req = gre_request();
+        req.fit_gre_for_check(&hub).unwrap();
+        assert_eq!(req.listen, "10.255.255.2:3080");
+        assert_eq!(req.dial, req.listen);
+        assert!(hub.networks.networks().unwrap().is_empty());
+        assert_eq!((req.network, req.encryption), (None, None));
+        // With the link: the exit side's address on it (direct: the exit accepts).
+        let net = hub
+            .networks
+            .create_network("kariz", "10.77.0.0/24", &[])
+            .unwrap();
+        hub.networks
+            .create_links(&net.id, &[("a".into(), "b".into())], &Default::default())
+            .unwrap();
+        let link = hub.networks.links(None).unwrap().remove(0);
+        let exit_addr = if link.a == "b" {
+            &link.addr_a
+        } else {
+            &link.addr_b
+        };
+        let mut req = gre_request();
+        req.fit_gre_for_check(&hub).unwrap();
+        assert_eq!(req.listen, format!("{exit_addr}:3080"));
+        let (entry, exit) = req.specs_with_kcp(None, None, None);
+        assert_eq!(entry.remote.as_deref(), Some(req.listen.as_str()));
+        assert_eq!(exit.listen.as_deref(), Some(req.listen.as_str()));
+        // Another transport is checked as it was asked.
+        let mut tcp = PairRequest {
+            transport: "tcpmux".into(),
+            ..gre_request()
+        };
+        tcp.fit_gre_for_check(&hub).unwrap();
+        assert_eq!(tcp.listen, "0.0.0.0:3080");
+    }
+
+    #[test]
+    fn a_gre_tunnel_runs_over_a_gre_network_made_if_there_is_none_and_writes_no_kariz_settings() {
+        let hub = Hub::new(
+            crate::db::Db::in_memory().unwrap(),
+            std::env::temp_dir().join("kariz-none"),
+        );
+        let mut req = gre_request();
+        req.fit_gre(&hub).unwrap();
+        let nets = hub.networks.networks().unwrap();
+        assert_eq!(nets.len(), 1, "made: kariz");
+        assert_eq!(nets[0].name, "kariz");
+        assert_eq!(req.network.as_deref(), Some(nets[0].id.as_str()));
+        assert_eq!(
+            (req.encryption, req.pool, req.max_conns_per_ip),
+            (None, None, None)
+        );
+        // The next one takes the same network.
+        let mut again = gre_request();
+        again.fit_gre(&hub).unwrap();
+        assert_eq!(again.network, Some(nets[0].id.clone()));
+        // A VXLAN network is not one.
+        let vxlan = hub
+            .networks
+            .create_network_of("vx", "10.88.0.0/16", crate::wire::LinkKind::Vxlan, 0, &[])
+            .unwrap();
+        let mut over_vxlan = PairRequest {
+            network: Some(vxlan.id),
+            ..gre_request()
+        };
+        assert_eq!(
+            over_vxlan.fit_gre(&hub).unwrap_err().to_string(),
+            "gre_network_kind"
+        );
+        // Other transports are left as they are.
+        let mut tcp = PairRequest {
+            transport: "tcpmux".into(),
+            mode: "reverse".into(),
+            ..gre_request()
+        };
+        tcp.fit_gre(&hub).unwrap();
+        assert_eq!(tcp.network, None);
+        assert_eq!(tcp.pool, Some(4));
+    }
 
     #[test]
     fn an_edit_that_names_other_servers_or_swaps_them_is_a_move() {

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
@@ -58,6 +58,27 @@ enum Command {
         /// agent as a service).
         #[arg(long, requires = "join")]
         no_run: bool,
+    },
+    /// Show or change, on this server itself, the ways its agent reaches the panel: for
+    /// when it cannot reach the panel to be told. Restart the agent afterwards
+    /// (`systemctl restart kariz-agent`). Once it is connected again, the panel's list for
+    /// this server replaces this one.
+    AgentRoutes {
+        #[arg(short, long, default_value = DEFAULT_AGENT_CONFIG)]
+        config: PathBuf,
+        /// Keep only these ways, in this order: direct, cloudflare, arvan, proxy (of the
+        /// ones it has, and `direct` always).
+        #[arg(long, value_delimiter = ',')]
+        order: Option<Vec<String>>,
+        /// The proxy way, `socks5://[user:password@]host:port` (added last when there is
+        /// none); `none` takes it away.
+        #[arg(long)]
+        proxy: Option<String>,
+        /// A way through a CDN: its kind (`cloudflare` or `arvan`), the panel's domain on it,
+        /// and what to dial (`host:port`, the domain or a clean IP), e.g.
+        /// `--cdn cloudflare kariz.example.com kariz.example.com:2053`.
+        #[arg(long, num_args = 3, value_names = ["KIND", "DOMAIN", "ADDR"])]
+        cdn: Option<Vec<String>>,
     },
     /// Make a one-time login link (valid for 60 minutes, works once).
     LoginLink {
@@ -231,6 +252,12 @@ fn main() -> Result<()> {
             join,
             no_run,
         } => run_agent(&config, join.as_deref(), no_run),
+        Command::AgentRoutes {
+            config,
+            order,
+            proxy,
+            cdn,
+        } => agent_routes(&config, order, proxy, cdn),
         Command::LoginLink { config, host } => {
             let config = Config::load(&config)?;
             let db = Db::open(&config.database())?;
@@ -520,6 +547,11 @@ fn serve(config: Config, config_path: &std::path::Path) -> Result<()> {
                 let hub = hub.clone();
                 async move { hub.open_saved_agent_ports().await }
             });
+            // Agents behind a CDN (the panel's domains), on its own port.
+            tokio::spawn({
+                let hub = hub.clone();
+                async move { hub.cdn_listen().await }
+            });
             state.agent_port = config.agent_port();
         }
         let app = http::router(&config.path, state);
@@ -553,6 +585,94 @@ async fn shutdown_signal() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
+}
+
+/// `kariz-panel agent-routes`: shows the agent's ways to the panel and changes them.
+fn agent_routes(
+    path: &std::path::Path,
+    order: Option<Vec<String>>,
+    proxy: Option<String>,
+    cdn: Option<Vec<String>>,
+) -> Result<()> {
+    use kariz_panel::wire::{Route, RouteKind};
+    let mut c = kariz_panel::agent::AgentConfig::load(path)?;
+    let mut routes = c.routes();
+    let changing = order.is_some() || proxy.is_some() || cdn.is_some();
+    if let Some(args) = cdn {
+        let kind = match args[0].as_str() {
+            "cloudflare" => RouteKind::Cloudflare,
+            "arvan" => RouteKind::Arvan,
+            other => bail!("a CDN is cloudflare or arvan, not {other}"),
+        };
+        let route = Route {
+            kind,
+            domain: Some(args[1].to_ascii_lowercase()),
+            addr: Some(args[2].clone()),
+            proxy: None,
+        };
+        if !route.valid() {
+            bail!("that CDN way is not valid (a domain, and host:port to dial)");
+        }
+        routes.retain(|r| r.domain != route.domain);
+        routes.push(route);
+    }
+    if let Some(p) = proxy {
+        routes.retain(|r| r.kind != RouteKind::Proxy);
+        if p != "none" {
+            let route = Route {
+                kind: RouteKind::Proxy,
+                domain: None,
+                addr: None,
+                proxy: Some(p),
+            };
+            if !route.valid() {
+                bail!("write the proxy as socks5://host:port or socks5://user:password@host:port");
+            }
+            routes.push(route);
+        }
+    }
+    if let Some(order) = order {
+        let mut next = Vec::new();
+        for name in &order {
+            let kind = match name.trim() {
+                "direct" => RouteKind::Direct,
+                "cloudflare" => RouteKind::Cloudflare,
+                "arvan" => RouteKind::Arvan,
+                "proxy" => RouteKind::Proxy,
+                other => bail!("unknown way {other:?}: direct, cloudflare, arvan or proxy"),
+            };
+            let found: Vec<Route> = routes.iter().filter(|r| r.kind == kind).cloned().collect();
+            if found.is_empty() && kind == RouteKind::Direct {
+                next.push(Route::direct());
+            }
+            for r in found {
+                if !next.contains(&r) {
+                    next.push(r);
+                }
+            }
+        }
+        if next.is_empty() {
+            bail!("none of those ways is in the agent's list");
+        }
+        routes = next;
+    }
+    if changing {
+        c.routes = routes.clone();
+        c.save(path)?;
+    }
+    println!("The agent tries these ways to the panel, in order:");
+    for (i, r) in routes.iter().enumerate() {
+        let to = match (&r.kind, &r.addr) {
+            (RouteKind::Direct, _) => c.panel.clone(),
+            (_, Some(addr)) => addr.clone(),
+            _ => String::new(),
+        };
+        println!("  {}. {}  {to}", i + 1, r.label());
+    }
+    if changing {
+        println!("Saved. Restart the agent to use them now: systemctl restart kariz-agent");
+    }
+    Ok(())
 }
 
 fn run_agent(path: &std::path::Path, join: Option<&str>, no_run: bool) -> Result<()> {

@@ -1,7 +1,8 @@
 import type { MuxSpec } from "./api";
 
 /** The transports a person chooses from. `tcp` with mux on is the core's `tcpmux`; with mux off, plain `tcp`. */
-export const TRANSPORTS = ["auto", "tcp", "ws", "wss", "quic", "kcp", "paqet"] as const;
+/** `gre`: carried by the kernel over a private GRE link (direct only, unencrypted); the rest are Kariz connections. */
+export const TRANSPORTS = ["auto", "tcp", "ws", "wss", "quic", "kcp", "paqet", "gre"] as const;
 
 /** Transports where mux can be turned off (`auto` and `quic` always multiplex). */
 export const MUX_OPTIONAL = ["tcp", "ws", "wss", "kcp", "paqet"];

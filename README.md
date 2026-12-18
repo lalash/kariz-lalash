@@ -129,8 +129,15 @@ A star on the repository, a report of a problem with its log, and a word to othe
 
 ## License
 
-Kariz is **source-available, not open source**. You may read the code and run the official releases on your
-own servers; using the core (or anything in it) anywhere else, copying it or redistributing it is not allowed.
-The full terms are in [LICENSE](LICENSE).
+Kariz is free software under the **GNU Affero General Public License v3.0** ([LICENSE](LICENSE)).
+You may run, study, modify and redistribute it. If you distribute a modified version, or run one
+for others over a network, you must offer them its full source under the same license.
+See [NOTICE](NOTICE) for the projects Kariz is based on.
+
+Based on C-Tunnel by CIAUB
+https://github.com/CIAUB/C-Tunnel
+
+Based on BackPack by Amin Mohammadi (AminMGMT)
+https://github.com/AminMGMT/BackPack
 
 <p align="center"><sub>© ErfanXRay</sub></p>

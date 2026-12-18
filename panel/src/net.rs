@@ -1,4 +1,4 @@
-//! What an agent does for a private network (GRE or VXLAN): make the
+//! What an agent does for a private network (GRE, IPIP, FOU or VXLAN): make the
 //! `kz-` interface of a link, address it, take it down, test the path across it, and keep
 //! the list so the interfaces come back after a reboot.
 //!
@@ -9,11 +9,21 @@
 //! A request carries **data**, never a command: every field is parsed and range-checked
 //! first, the programs that run (`ip`, `ping`) get fixed arguments with the checked values,
 //! and only interfaces whose names start with `kz-` are ever touched.
+//!
+//! [`Net::watch_round`] is ported from BackPack by Amin Mohammadi (AminMGMT),
+//! https://github.com/AminMGMT/BackPack (AGPL-3.0): the keepalive pings and the firewall
+//! reading of a kernel GRE link (`internal/tunnel/l3/kernelgre_linux.go`, `runKernelGRE`;
+//! `internal/manage/health/grecheck.go`). See `crate::linkwatch`.
+//!
+//! The IPIP and FOU links ([`commands`], [`Net::fou_listen`]) are ported from C-Tunnel by
+//! CIAUB, https://github.com/CIAUB/C-Tunnel (AGPL-3.0): `scripts/ctunnel-kernel.sh`
+//! (`fou_args`: load `fou`, open the port for the inner protocol, `encap fou encap-sport
+//! auto`; the `ipip` tunnel and its FOU option; closing the port with the tunnel).
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -36,6 +46,15 @@ pub const OLD_GRE_MTU: u32 = 1476;
 /// VXLAN adds 50 (outer IPv4, UDP, VXLAN and the inner Ethernet header).
 pub const VXLAN_MTU: u32 = 1450;
 
+/// IPIP adds only the outer IPv4 header (20).
+pub const IPIP_MTU: u32 = 1480;
+
+/// FOU adds the outer IPv4 header (20) and UDP (8): it is IPIP with a UDP header between.
+pub const FOU_MTU: u32 = 1472;
+
+/// The UDP port FOU uses unless a network says otherwise.
+pub const FOU_PORT: u16 = 5555;
+
 /// An IPv6 header is 20 bytes larger than an IPv4 one. (`ip6gre` is made without the
 /// 8-byte encapsulation limit option, which many networks drop.)
 pub const IPV6_EXTRA: u32 = 20;
@@ -48,6 +67,8 @@ pub fn overhead(kind: LinkKind, v6: bool) -> u32 {
     let v4 = match kind {
         LinkKind::Gre => PATH_MTU - DEFAULT_MTU,
         LinkKind::Vxlan => PATH_MTU - VXLAN_MTU,
+        LinkKind::Ipip => PATH_MTU - IPIP_MTU,
+        LinkKind::Fou => PATH_MTU - FOU_MTU,
     };
     if v6 {
         v4 + IPV6_EXTRA
@@ -157,6 +178,22 @@ pub fn validate(spec: &NetSpec) -> Result<(IpAddr, IpAddr, Ipv4Addr, Ipv4Addr)> 
                 bail!("a VXLAN link needs a UDP port");
             }
         }
+        LinkKind::Ipip => {
+            if spec.port != 0 {
+                bail!("an IPIP link has no port");
+            }
+        }
+        LinkKind::Fou => {
+            if spec.port == 0 {
+                bail!("a FOU link needs a UDP port");
+            }
+        }
+    }
+    if !spec.kind.ipv6_ok() && local.is_ipv6() {
+        bail!(
+            "an {} link runs between IPv4 addresses only",
+            spec.kind.as_str()
+        );
     }
     let v6 = local.is_ipv6();
     let most = max_mtu(spec.kind, v6);
@@ -227,6 +264,49 @@ pub fn commands(spec: &NetSpec) -> Result<Vec<Vec<String>>> {
         ],
         // One peer: the kernel sends every frame to `remote`, so nothing is flooded. The
         // same over IPv6.
+        // IPv4 in IPv4. It has no key: the kernel tells such tunnels apart by their two
+        // addresses alone, so the panel makes one between two servers at most. Made with
+        // `ip link` (netlink), which loads the `ipip` module itself; `ip tunnel` does not
+        // always.
+        (LinkKind::Ipip, _) => vec![
+            s("link"),
+            s("add"),
+            spec.name.clone(),
+            s("type"),
+            s("ipip"),
+            s("local"),
+            local.to_string(),
+            s("remote"),
+            remote.to_string(),
+            s("ttl"),
+            s("64"),
+        ],
+        // IPIP whose packets go inside UDP to the other server's FOU port; what comes in on
+        // this server's FOU port (see [`Net::fou_listen`]) is unwrapped and handed to it as
+        // IPIP. The source port follows the flow, so the path can spread the flows. Not GRE
+        // inside: when the receiving server's GRO merges GRE-in-FOU packets, the merged
+        // packet loses its UDP-tunnel mark (GRE's GRO sets the GSO type outright) and the
+        // FOU socket drops it, most of a TCP flow on Ubuntu 24.04's kernel. IPIP's GRO keeps
+        // the mark. Like IPIP it has no key: one such tunnel between two addresses.
+        (LinkKind::Fou, _) => vec![
+            s("link"),
+            s("add"),
+            spec.name.clone(),
+            s("type"),
+            s("ipip"),
+            s("local"),
+            local.to_string(),
+            s("remote"),
+            remote.to_string(),
+            s("ttl"),
+            s("64"),
+            s("encap"),
+            s("fou"),
+            s("encap-sport"),
+            s("auto"),
+            s("encap-dport"),
+            spec.port.to_string(),
+        ],
         (LinkKind::Vxlan, _) => vec![
             s("link"),
             s("add"),
@@ -263,6 +343,40 @@ pub fn commands(spec: &NetSpec) -> Result<Vec<Vec<String>>> {
             s("up"),
         ],
     ])
+}
+
+/// The `ip` arguments that open FOU port `port` for IPIP (`ip fou add port P ipproto 4`),
+/// and that close it again.
+pub fn fou_add(port: u16) -> Vec<String> {
+    ["fou", "add", "port", &port.to_string(), "ipproto", "4"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+pub fn fou_del(port: u16) -> Vec<String> {
+    ["fou", "del", "port", &port.to_string()]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+/// Whether `ip fou show` output has port `port` open for IPIP (`port 5555 ipproto 4`).
+pub fn fou_open(show: &str, port: u16) -> bool {
+    let want = format!("port {port} ipproto 4");
+    show.lines().any(|l| l.trim() == want)
+}
+
+/// The FOU ports the links in `links` need open.
+fn fou_ports<'a>(links: impl IntoIterator<Item = &'a NetSpec>) -> Vec<u16> {
+    let mut ports: Vec<u16> = links
+        .into_iter()
+        .filter(|l| l.kind == LinkKind::Fou)
+        .map(|l| l.port)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
 }
 
 // The average round trip in `ping`'s summary line (`rtt min/avg/max/mdev = 0.4/0.6/...`).
@@ -305,6 +419,8 @@ pub struct Net {
     lock: tokio::sync::Mutex<()>,
     /// Where the kernel lists the interfaces (`/sys/class/net`).
     sys: PathBuf,
+    /// Whether the far end of each link answers across it ([`Net::watch_round`]).
+    watch: std::sync::Mutex<crate::linkwatch::Watch>,
 }
 
 impl Net {
@@ -318,6 +434,7 @@ impl Net {
             state,
             lock: tokio::sync::Mutex::new(()),
             sys: PathBuf::from("/sys/class/net"),
+            watch: std::sync::Mutex::default(),
         }
     }
 
@@ -363,6 +480,14 @@ impl Net {
     /// Makes the interface (again, if it exists) without touching the saved list.
     async fn apply(&self, spec: &NetSpec) -> Result<()> {
         let cmds = commands(spec)?;
+        match spec.kind {
+            LinkKind::Fou => self.fou_listen(spec.port).await?,
+            // `ip link` loads it too; this is for a kernel that only loads it by name.
+            LinkKind::Ipip => {
+                let _ = self.exec.run("modprobe", vec!["ipip".into()]).await;
+            }
+            _ => {}
+        }
         // A link of that name that is already there is replaced.
         let _ = self
             .exec
@@ -378,6 +503,35 @@ impl Net {
             }
         }
         Ok(())
+    }
+
+    /// Opens FOU port `port` for IPIP, unless it is open for IPIP already (another link uses
+    /// it). The `fou` module is loaded first: `ip` does not load it, and without it no FOU
+    /// link can be made. A port that something else holds (a program, or FOU for another
+    /// protocol) is an error: the kernel says `Address already in use` either way.
+    async fn fou_listen(&self, port: u16) -> Result<()> {
+        let _ = self.exec.run("modprobe", vec!["fou".into()]).await;
+        if let Ok((true, open)) = self.exec.run("ip", vec!["fou".into(), "show".into()]).await {
+            if fou_open(&open, port) {
+                return Ok(());
+            }
+        }
+        let (ok, text) = self.exec.run("ip", fou_add(port)).await?;
+        if ok {
+            Ok(())
+        } else {
+            bail!("ip fou add port {port} failed: {}", text.trim())
+        }
+    }
+
+    /// Closes the FOU ports of `gone` that no link in `kept` uses any more.
+    async fn fou_release(&self, gone: &[NetSpec], kept: &[NetSpec]) {
+        let still = fou_ports(kept);
+        for port in fou_ports(gone) {
+            if !still.contains(&port) {
+                let _ = self.exec.run("ip", fou_del(port)).await;
+            }
+        }
     }
 
     /// Makes `spec`, which the server had as `old`. When only the MTU changed and the
@@ -440,6 +594,12 @@ impl Net {
         }
         let _guard = self.lock.lock().await;
         let mut state = self.load();
+        let gone: Vec<NetSpec> = state
+            .link
+            .iter()
+            .filter(|l| l.name == name)
+            .cloned()
+            .collect();
         state.link.retain(|l| l.name != name);
         self.save(&state)?;
         // Already gone is fine.
@@ -447,6 +607,7 @@ impl Net {
             .exec
             .run("ip", vec!["link".into(), "del".into(), name.to_owned()])
             .await;
+        self.fou_release(&gone, &state.link).await;
         Ok(())
     }
 
@@ -465,6 +626,11 @@ impl Net {
             }
         }
         let mut failed = Vec::new();
+        for port in fou_ports(&wanted) {
+            if let Err(e) = self.fou_listen(port).await {
+                failed.push(format!("FOU port {port}: {e:#}"));
+            }
+        }
         for spec in &wanted {
             let had = state.link.iter().find(|l| l.name == spec.name);
             if had == Some(spec) && self.exists(&spec.name) {
@@ -474,6 +640,7 @@ impl Net {
                 failed.push(format!("{}: {e:#}", spec.name));
             }
         }
+        self.fou_release(&state.link, &wanted).await;
         self.save(&State { link: wanted })?;
         if failed.is_empty() {
             Ok(())
@@ -491,7 +658,13 @@ impl Net {
     pub async fn restore(&self) -> Vec<(String, Result<()>)> {
         let _guard = self.lock.lock().await;
         let mut out = Vec::new();
-        for spec in self.load().link {
+        let saved = self.load().link;
+        for port in fou_ports(&saved) {
+            // A link whose interface is there still needs its port (the module may have
+            // been unloaded); one that is made again opens it itself.
+            let _ = self.fou_listen(port).await;
+        }
+        for spec in saved {
             let name = spec.name.clone();
             let made = if self.exists(&name) && validate(&spec).is_ok() {
                 self.ip(vec!["link".into(), "set".into(), name.clone(), "up".into()])
@@ -531,6 +704,69 @@ impl Net {
             Ok((false, _)) => fail("no answer across the link".into()),
             Err(e) => fail(format!("{e:#}")),
         }
+    }
+
+    fn watch(&self) -> std::sync::MutexGuard<'_, crate::linkwatch::Watch> {
+        self.watch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// One round of the links' watch ([`crate::linkwatch`]): the far end of every saved link
+    /// is pinged across it, all at once, and the answers are kept for [`Net::alive`]. A GRE
+    /// link that stays silent has its server's firewall read (at most once a minute) for a
+    /// rule that drops GRE.
+    pub async fn watch_round(&self) {
+        let links: Vec<NetSpec> = self
+            .load()
+            .link
+            .into_iter()
+            .filter(|l| validate(l).is_ok())
+            .collect();
+        let names: Vec<String> = links.iter().map(|l| l.name.clone()).collect();
+        self.watch().keep(&names, Instant::now());
+        let mut pings = tokio::task::JoinSet::new();
+        for l in &links {
+            if !self.exists(&l.name) {
+                continue;
+            }
+            let args: Vec<String> = [
+                "-n",
+                "-c",
+                "1",
+                "-W",
+                "2",
+                "-I",
+                l.name.as_str(),
+                l.peer.as_str(),
+            ]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+            let (exec, name) = (self.exec.clone(), l.name.clone());
+            pings.spawn(async move { (name, exec.run("ping", args).await) });
+        }
+        while let Some(done) = pings.join_next().await {
+            if let Ok((name, Ok((true, text)))) = done {
+                self.watch()
+                    .answered(&name, parse_ping(&text), Instant::now());
+            }
+        }
+        for l in &links {
+            if !self.watch().wants_hint(&l.name, Instant::now()) {
+                continue;
+            }
+            let tool = if is_v6(l) { "ip6tables" } else { "iptables" };
+            let carried = crate::linkwatch::Carried::of(l.kind, l.port);
+            let hint = match self.exec.run(tool, vec!["-S".into(), "INPUT".into()]).await {
+                Ok((true, rules)) => crate::linkwatch::hint(&rules, tool, &l.remote, carried),
+                _ => None,
+            };
+            self.watch().set_hint(&l.name, hint, Instant::now());
+        }
+    }
+
+    /// What the watch found: whether the far end of each link answers.
+    pub fn alive(&self) -> Vec<crate::wire::LinkAlive> {
+        self.watch().report(Instant::now())
     }
 
     /// Whether a `size`-byte packet reaches `ip` whole: two pings of that size that may not
@@ -601,7 +837,7 @@ impl Net {
         out
     }
 
-    /// Whether this server can make GRE and VXLAN interfaces, and the state of the links it
+    /// Whether this server can make GRE, VXLAN, IPIP and FOU interfaces, and the state of the links it
     /// keeps.
     pub async fn status(&self) -> NetStatus {
         let (gre, reason) = self
@@ -681,6 +917,50 @@ impl Net {
                 ],
             )
             .await;
+        // IPIP has no key: the probe's documentation addresses are never a link's. The
+        // module is loaded first, as for a link.
+        let _ = self.exec.run("modprobe", vec!["ipip".into()]).await;
+        let (ipip, ipip_reason) = self
+            .probe(
+                "kz-probei",
+                &[
+                    "link",
+                    "add",
+                    "kz-probei",
+                    "type",
+                    "ipip",
+                    "local",
+                    "192.0.2.1",
+                    "remote",
+                    "192.0.2.2",
+                ],
+            )
+            .await;
+        // FOU needs the `fou` module, which `ip` does not load. Another remote than the
+        // IPIP probe's: the two would be the same tunnel to the kernel.
+        let _ = self.exec.run("modprobe", vec!["fou".into()]).await;
+        let (fou, fou_reason) = self
+            .probe(
+                "kz-probef",
+                &[
+                    "link",
+                    "add",
+                    "kz-probef",
+                    "type",
+                    "ipip",
+                    "local",
+                    "192.0.2.1",
+                    "remote",
+                    "192.0.2.3",
+                    "encap",
+                    "fou",
+                    "encap-sport",
+                    "auto",
+                    "encap-dport",
+                    "5555",
+                ],
+            )
+            .await;
         let links = self
             .load()
             .link
@@ -708,6 +988,10 @@ impl Net {
             gre6_reason,
             vxlan6,
             vxlan6_reason,
+            ipip: Some(ipip),
+            ipip_reason,
+            fou: Some(fou),
+            fou_reason,
             links,
         }
     }
@@ -806,6 +1090,146 @@ mod tests {
         assert!(commands(&other).unwrap()[0]
             .join(" ")
             .contains("dstport 8472"));
+    }
+
+    fn ipip() -> NetSpec {
+        NetSpec {
+            mtu: IPIP_MTU,
+            kind: LinkKind::Ipip,
+            ..spec()
+        }
+    }
+
+    fn fou() -> NetSpec {
+        NetSpec {
+            mtu: FOU_MTU,
+            kind: LinkKind::Fou,
+            port: FOU_PORT,
+            ..spec()
+        }
+    }
+
+    #[test]
+    fn an_ipip_link_is_a_keyless_ipip_tunnel_of_mtu_1480() {
+        let lines: Vec<String> = commands(&ipip())
+            .unwrap()
+            .iter()
+            .map(|c| c.join(" "))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "link add kz-a1b2c type ipip local 203.0.113.5 remote 198.51.100.7 ttl 64",
+                "addr add 10.77.0.1/30 dev kz-a1b2c",
+                "link set kz-a1b2c mtu 1480 up",
+            ]
+        );
+        assert_eq!(max_mtu(LinkKind::Ipip, false), 1480);
+        // no port, and IPv4 only
+        assert!(validate(&NetSpec { port: 5, ..ipip() }).is_err());
+        let v6 = NetSpec {
+            local: "2001:db8:1::5".into(),
+            remote: "2001:db8:2::7".into(),
+            mtu: 1400,
+            ..ipip()
+        };
+        assert!(format!("{:#}", validate(&v6).unwrap_err()).contains("IPv4 addresses only"));
+    }
+
+    #[test]
+    fn a_fou_link_is_ipip_inside_udp_to_its_port_of_mtu_1472() {
+        let lines: Vec<String> = commands(&fou())
+            .unwrap()
+            .iter()
+            .map(|c| c.join(" "))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "link add kz-a1b2c type ipip local 203.0.113.5 remote 198.51.100.7 ttl 64 encap fou encap-sport auto encap-dport 5555",
+                "addr add 10.77.0.1/30 dev kz-a1b2c",
+                "link set kz-a1b2c mtu 1472 up",
+            ]
+        );
+        assert_eq!(max_mtu(LinkKind::Fou, false), 1472);
+        assert!(
+            validate(&NetSpec { port: 0, ..fou() }).is_err(),
+            "a port is needed"
+        );
+        assert!(validate(&NetSpec { mtu: 1473, ..fou() }).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_fou_link_opens_its_port_once_and_closes_it_with_the_last_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("net.toml");
+        let fake = Arc::new(Fake::default());
+        let net = Net::with_exec(Some(file.clone()), fake.clone());
+        net.up(fou()).await.unwrap();
+        let c = calls(&fake);
+        let at = |line: &str| c.iter().position(|x| x == line).unwrap();
+        assert!(at("modprobe fou") < at("ip fou add port 5555 ipproto 4"));
+        assert!(c
+            .iter()
+            .any(|x| x.starts_with("ip link add kz-a1b2c type ipip")));
+        assert!(
+            at("ip fou add port 5555 ipproto 4")
+                < c.iter().position(|x| x.starts_with("ip link add")).unwrap()
+        );
+        let second = NetSpec {
+            name: "kz-b2".into(),
+            key: 4243,
+            address: "10.77.0.5".into(),
+            peer: "10.77.0.6".into(),
+            ..fou()
+        };
+        net.up(second).await.unwrap();
+        net.down("kz-a1b2c").await.unwrap();
+        assert!(
+            !calls(&fake).iter().any(|x| x.starts_with("ip fou del")),
+            "another link still uses the port"
+        );
+        net.down("kz-b2").await.unwrap();
+        assert_eq!(calls(&fake).last().unwrap(), "ip fou del port 5555");
+        // a port that cannot be opened (for another reason than being open already)
+        let open = Arc::new(Fake {
+            fail_on: Some("fou add"),
+            ..Fake::default()
+        });
+        let net = Net::with_exec(None, open.clone());
+        assert!(
+            net.up(fou()).await.is_err(),
+            "a port that cannot be opened fails the link"
+        );
+    }
+
+    #[test]
+    fn a_fou_port_is_open_for_ipip_only_when_listed_so() {
+        let show = "port 5555 ipproto 4\nport 6000 gue\nport 7000 ipproto 47\n";
+        assert!(fou_open(show, 5555));
+        assert!(!fou_open(show, 6000), "open for another protocol");
+        assert!(!fou_open(show, 7000), "open for GRE");
+        assert!(!fou_open(show, 555));
+        assert!(!fou_open("", 5555));
+    }
+
+    #[tokio::test]
+    async fn sync_closes_the_fou_port_no_wanted_link_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("net.toml");
+        let fake = Arc::new(Fake::default());
+        let net = Net::with_exec(Some(file.clone()), fake.clone());
+        net.up(fou()).await.unwrap();
+        net.sync(vec![spec()]).await.unwrap();
+        assert!(calls(&fake).contains(&"ip fou del port 5555".to_owned()));
+        let before = calls(&fake).len();
+        net.sync(vec![NetSpec {
+            name: "kz-x".into(),
+            ..fou()
+        }])
+        .await
+        .unwrap();
+        assert!(calls(&fake)[before..].contains(&"ip fou add port 5555 ipproto 4".to_owned()));
     }
 
     fn gre6() -> NetSpec {
@@ -1209,6 +1633,51 @@ mod tests {
             assert_eq!(net.path_mtu(bad).await, None, "{bad}");
         }
         assert_eq!(*fake.pings.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_watch_pings_each_link_across_it_and_reads_the_firewall_of_a_silent_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = dir.path().join("sys");
+        let state = dir.path().join("net.toml");
+        let fake = Arc::new(Fake {
+            ping: "rtt min/avg/max/mdev = 1.0/2.5/4.0/0.5 ms\n",
+            ..Fake::default()
+        });
+        let net = Net::with_exec(Some(state.clone()), fake.clone()).with_sys(sys.clone());
+        net.up(spec()).await.unwrap();
+        // No interface in the kernel: nothing to ping across, and nothing has answered.
+        net.watch_round().await;
+        assert!(!calls(&fake).iter().any(|c| c.starts_with("ping -n")));
+        assert!(!net.alive()[0].alive);
+
+        std::fs::create_dir_all(sys.join("kz-a1b2c")).unwrap();
+        net.watch_round().await;
+        let alive = net.alive();
+        assert_eq!(alive.len(), 1);
+        assert!(alive[0].alive);
+        assert_eq!(alive[0].rtt_ms, Some(2.5));
+        assert!(calls(&fake).contains(&"ping -n -c 1 -W 2 -I kz-a1b2c 10.77.0.2".to_owned()));
+
+        // The far end is silent: this server's firewall is read for a cause (it has no
+        // rules here, so none is named).
+        let fake = Arc::new(Fake {
+            fail_on: Some("ping -n"),
+            ..Fake::default()
+        });
+        let net = Net::with_exec(Some(state), fake.clone()).with_sys(sys);
+        net.watch_round().await;
+        let alive = net.alive();
+        assert!(!alive[0].alive);
+        assert_eq!(alive[0].hint, None);
+        assert!(calls(&fake).contains(&"iptables -S INPUT".to_owned()));
+        // Read once a minute, not every round.
+        net.watch_round().await;
+        let reads = calls(&fake)
+            .iter()
+            .filter(|c| c.starts_with("iptables"))
+            .count();
+        assert_eq!(reads, 1);
     }
 
     #[tokio::test]

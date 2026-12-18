@@ -126,7 +126,17 @@ cargo build --release --no-default-features   # بدون quic و kcp
 
 ## مجوز
 
-کاریز **کدباز نیست، «سورس‌در‌دسترس» است**. می‌توانید کد را بخوانید و نسخه‌های رسمی را روی سرورهای خودتان اجرا کنید؛ استفاده از هسته (یا هر بخشی از آن) در جای دیگر، کپی کردن یا پخش کردنش مجاز نیست. متن کامل شرایط در فایل [LICENSE](LICENSE) است (متن انگلیسی معتبر است).
+کاریز نرم‌افزار آزاد است و با مجوز **GNU Affero General Public License نسخهٔ ۳** منتشر می‌شود (فایل [LICENSE](LICENSE)؛ متن انگلیسی معتبر است). می‌توانید آن را اجرا کنید، بخوانید، تغییر دهید و پخش کنید. اگر نسخهٔ تغییریافته را پخش کنید یا آن را روی شبکه برای دیگران اجرا کنید، باید سورس کاملش را با همین مجوز در اختیارشان بگذارید. پروژه‌هایی که کاریز بر پایهٔ آن‌هاست در فایل [NOTICE](NOTICE) آمده‌اند.
+
+<div dir="ltr">
+
+Based on C-Tunnel by CIAUB
+https://github.com/CIAUB/C-Tunnel
+
+Based on BackPack by Amin Mohammadi (AminMGMT)
+https://github.com/AminMGMT/BackPack
+
+</div>
 
 <p align="center"><sub>© ErfanXRay</sub></p>
 

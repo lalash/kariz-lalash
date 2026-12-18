@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { ApiError, api, isPrivatePath, kindLabel } from "./api";
 import type { Bench, BenchCandidate, ServerInfo } from "./api";
 import { useApp } from "./store";
@@ -12,7 +13,7 @@ export interface BenchChoice {
   transport: string;
   mode: "reverse" | "direct";
   network: string | null;
-  path: "public" | "ipv6" | "gre" | "vxlan";
+  path: "public" | "ipv6" | "gre" | "vxlan" | "ipip" | "fou";
   host: string | null;
   /** The server name a wss result was measured with. */
   sni: string | null;
@@ -30,18 +31,16 @@ export const choiceOf = (c: BenchCandidate): BenchChoice => ({
 /** Whether a host is an IPv6 address (with or without brackets). */
 export const isV6 = (host: string) => host.replace(/^\[|\]$/g, "").includes(":");
 
-const LABELS: Record<string, string> = { tcpmux: "TCP", kcp: "KCP", ws: "WS", wss: "WSS", quic: "QUIC", paqet: "Paqet" };
+const LABELS: Record<string, string> = { tcpmux: "TCP", kcp: "KCP", ws: "WS", wss: "WSS", quic: "QUIC", paqet: "Paqet", gre: "Kernel" };
 /** A transport as the benchmark shows it. */
 export const benchLabel = (transport: string) => LABELS[transport] ?? transport.toUpperCase();
 
 /** A server name a wss test can send: a domain. */
 const SNI = /^(?=.*[a-z])[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/i;
 
-/** The candidates a run measures for speed (the best few of the probe stage). */
-const SPEED_TOP = 3;
-/** About how long each stage takes, in seconds, for the time-left estimate. */
+/** About how long each stage takes, in seconds, for the time-left estimate (every candidate that gets through is measured for speed). */
 const PROBE_SECONDS = 9;
-const SPEED_SECONDS = 4.5;
+const SPEED_SECONDS = 5.5;
 
 type T = (k: string, v?: Record<string, string | number>) => string;
 
@@ -82,7 +81,7 @@ function PathTags({ c }: { c: BenchCandidate }) {
   return (
     <>
       {c.path === "ipv6" && <span className="tag via">IPv6</span>}
-      {isPrivatePath(c.path) && <span className="tag via">{kindLabel(c.path === "vxlan" ? "vxlan" : "gre")}</span>}
+      {isPrivatePath(c.path) && <span className="tag via">{kindLabel(c.path)}</span>}
       {c.sni && (
         <span className="tag via" title={c.sni}>
           SNI
@@ -132,7 +131,6 @@ export function BenchPanel({
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
   const [now, setNow] = useState(Date.now());
-  const [showMore, setShowMore] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
   const [sni, setSni] = useState(sniGiven);
   const [sniOpen, setSniOpen] = useState(!!sniGiven);
@@ -185,7 +183,6 @@ export function BenchPanel({
     if (sniBad) return;
     setError("");
     setStarting(true);
-    setShowMore(false);
     setShowDetails(false);
     try {
       const { id } = await api.benchStart(entry, exit, profile, port, sni.trim() || undefined);
@@ -275,28 +272,23 @@ export function BenchPanel({
   const cands = bench.candidates;
   const modes = (["reverse", "direct"] as const).filter((m) => cands.some((c) => c.mode === m));
   const listenerOf = (m: "reverse" | "direct") => (m === "reverse" ? bench.entry : bench.exit);
-  const chipTitle = (c: BenchCandidate) =>
-    c.state === "fail"
-      ? reason(t, c.error, names)
-      : c.state === "ok" && c.latency
-        ? `${num(c.latency.p50_ms, c.latency.p50_ms < 10 ? 1 : 0)} ms`
-        : t(`bench.st.${c.state}`);
 
   // ---- running ----
   if (running) {
     const elapsed = Math.max(0, (now - bench.started) / 1000);
     const probed = cands.filter((c) => c.state !== "wait" && c.state !== "probe").length;
-    const measured = cands.filter((c) => c.download_mbps != null).length;
+    const measured = cands.filter((c) => c.download_mbps != null || (c.state === "fail" && c.latency)).length;
     const measuring = cands.some((c) => c.state === "speed");
-    const top = SPEED_TOP + (bench.ipv6 === "tested" ? 1 : 0);
+    // Before the speed stage, about two in three get through; after it starts, the ones that did.
+    const toMeasure = bench.state === "probe" ? Math.max(1, Math.round(cands.length * 0.66)) : Math.max(1, cands.filter((c) => c.state === "ok" || c.state === "speed" || c.download_mbps != null).length);
     const fraction =
       bench.state === "probe"
-        ? 0.4 * (probed / Math.max(1, cands.length))
-        : 0.4 + 0.6 * Math.min(1, (measured + (measuring ? 0.5 : 0)) / top);
+        ? 0.25 * (probed / Math.max(1, cands.length))
+        : 0.25 + 0.75 * Math.min(1, (measured + (measuring ? 0.5 : 0)) / toMeasure);
     const left =
       bench.state === "probe"
-        ? Math.max(1, PROBE_SECONDS - elapsed) + top * SPEED_SECONDS
-        : Math.max(1, (top - measured - (measuring ? 0.5 : 0)) * SPEED_SECONDS);
+        ? Math.max(1, PROBE_SECONDS - elapsed) + toMeasure * SPEED_SECONDS
+        : Math.max(1, (toMeasure - measured - (measuring ? 0.5 : 0)) * SPEED_SECONDS);
     return (
       <div className="bench is-running">
         <div className="bench-run-head">
@@ -317,31 +309,8 @@ export function BenchPanel({
         <p className="sr-only" role="status">
           {t(`bench.stage.${bench.state}`)}
         </p>
-        <div className="bench-chips-live">
-          {modes.map((m) => (
-            <div key={m} className="bench-chip-row">
-              <span className="bench-chip-mode small muted" title={t("bench.listens", { name: name(listenerOf(m)) })}>
-                {t(`bench.mode.${m}`)}
-              </span>
-              <ul>
-                {cands
-                  .filter((c) => c.mode === m)
-                  .map((c) => (
-                    <li key={c.key} className={`bench-chip st-${c.state}`} title={chipTitle(c)} dir="ltr">
-                      {c.state === "ok" && <Icon name="check" size={12} />}
-                      {c.state === "fail" && <Icon name="x" size={12} />}
-                      {(c.state === "probe" || c.state === "speed") && <span className="bench-spin" aria-hidden="true" />}
-                      <span className="mono">{benchLabel(c.transport)}</span>
-                      {c.path === "ipv6" && <small>v6</small>}
-                      {isPrivatePath(c.path) && <small>{kindLabel(c.path === "vxlan" ? "vxlan" : "gre")}</small>}
-                      {c.sni && <small>SNI</small>}
-                      <span className="sr-only">{chipTitle(c)}</span>
-                    </li>
-                  ))}
-              </ul>
-            </div>
-          ))}
-        </div>
+        <BenchChart cands={cands} live />
+        <BenchTable cands={cands} live names={names} />
       </div>
     );
   }
@@ -350,22 +319,15 @@ export function BenchPanel({
   const ok = cands.filter((c) => c.state === "ok");
   const ranked = cands.filter((c) => c.score != null).sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
   const best = ranked[0];
-  const runnersUp = ranked.slice(1, 3);
   const finishedAgo = bench.finished ? ago(Math.max(0, (Date.now() - bench.finished) / 1000)) : null;
   const tookSecs = bench.finished ? Math.round((bench.finished - bench.started) / 1000) : null;
   const testedPort = cands.find((c) => c.port != null)?.port ?? null;
   const old = bench.finished != null && Date.now() - bench.finished > 24 * 3600 * 1000;
   const current = isCurrent ? ranked.find(isCurrent) : undefined;
   const isCurrentTransport = isCurrent ? cands.find(isCurrent)?.transport : undefined;
-  // Everything past the top three, in one list: the rest of the ranking, what got through without a speed
-  // test, what did not get through, what was not reached.
-  const rest = [
-    ...ranked.slice(3),
-    ...ok.filter((c) => c.score == null),
-    ...cands.filter((c) => c.state === "fail"),
-    ...cands.filter((c) => c.state === "skip"),
-  ];
-  const failedCount = cands.filter((c) => c.state === "fail").length;
+  // Every candidate in one table: the ranking (all that were measured for speed), what got through without a
+  // speed test, what did not get through, what was not reached.
+  const rest = [...ok.filter((c) => c.score == null), ...cands.filter((c) => c.state === "fail"), ...cands.filter((c) => c.state === "skip")];
 
   // Why the best is the best, in a few words.
   const whys: string[] = [];
@@ -537,39 +499,11 @@ export function BenchPanel({
         )
       )}
 
-      {runnersUp.length > 0 && (
-        <ol className="bench-rank" aria-label={t("bench.ranking")}>
-          {runnersUp.map((c, i) => (
-            <li key={c.key}>
-              <span className="bench-pos num">{num(i + 2)}</span>
-              <span className="bench-t mono" dir="ltr">
-                {benchLabel(c.transport)}
-              </span>
-              <span className="bench-chips">
-                <span className="tag">{t(`bench.mode.${c.mode}`)}</span>
-                <PathTags c={c} />
-              </span>
-              <span className="grow" />
-              <span className="bench-mini small num">
-                <b className={`bench-score-n ${tone(c.score ?? 0)}`}>{num(c.score ?? 0)}</b>
-                <span>
-                  {mbps(c.download_mbps)} <bdi dir="ltr">Mbps</bdi>
-                </span>
-              </span>
-              {applyButton(c, true)}
-            </li>
-          ))}
-        </ol>
-      )}
+      {ranked.length > 0 && <BenchChart cands={cands} />}
+      <BenchTable cands={[...ranked, ...rest]} ranked names={names} action={(c) => (c.state === "ok" && c !== best ? applyButton(c, true) : null)} />
+
 
       <div className="bench-foot">
-        {rest.length > 0 && (
-          <button className="linklike small" type="button" aria-expanded={showMore} onClick={() => setShowMore(!showMore)}>
-            <Icon name="chevron" size={14} />
-            {t("bench.more", { n: num(rest.length) })}
-            {failedCount > 0 && ` ${t("bench.moreFail", { n: num(failedCount) })}`}
-          </button>
-        )}
         <span className="grow" />
         <span className="small muted">
           {[finishedAgo && t("bench.when", { ago: finishedAgo }), tookSecs != null && t("bench.took", { n: num(tookSecs) }), testedPort != null && digitsOf(t("bench.port", { port: String(testedPort) }))]
@@ -579,41 +513,9 @@ export function BenchPanel({
         {startButton(t("bench.again"), false)}
       </div>
 
-      {showMore && (
-        <div className="bench-rest">
-          <ul>
-            {rest.map((c) => (
-              <li key={c.key} className={`st-${c.state}`}>
-                {c.state === "ok" ? <Icon name="check" size={14} /> : c.state === "fail" ? <Icon name="x" size={14} /> : <span className="bench-glyph" aria-hidden="true" />}
-                <span className="bench-t mono" dir="ltr">
-                  {benchLabel(c.transport)}
-                </span>
-                <span className="bench-chips">
-                  <span className="tag">{t(`bench.mode.${c.mode}`)}</span>
-                  <PathTags c={c} />
-                </span>
-                <span className="grow" />
-                {c.score != null ? (
-                  <span className="bench-mini small num">
-                    <b className={`bench-score-n ${tone(c.score)}`}>{num(c.score)}</b>
-                    <span>
-                      {mbps(c.download_mbps)} <bdi dir="ltr">Mbps</bdi>
-                    </span>
-                  </span>
-                ) : (
-                  <span className="small">
-                    {c.state === "fail" ? reason(t, c.error, names) : c.state === "skip" ? t("bench.st.skip") : t("bench.notMeasured", { ms: c.latency ? num(c.latency.p50_ms, 0) : "—" })}
-                  </span>
-                )}
-              </li>
-            ))}
-          </ul>
-          {missing6 && <p className="small muted">{t("bench.ipv6.missing", { name: `⁨${name(missing6)}⁩` })}</p>}
-          {cands.some((c) => isPrivatePath(c.path)) && <p className="small muted">{t("bench.gre.why")}</p>}
-          <p className="small muted">{t("bench.snapshot")}</p>
-        </div>
-      )}
-      {!showMore && missing6 && !note && <p className="small muted bench-snapshot">{t("bench.ipv6.missing", { name: `⁨${name(missing6)}⁩` })}</p>}
+      {missing6 && <p className="small muted">{t("bench.ipv6.missing", { name: `⁨${name(missing6)}⁩` })}</p>}
+      {cands.some((c) => isPrivatePath(c.path)) && <p className="small muted">{t("bench.gre.why")}</p>}
+      <p className="small muted">{t("bench.snapshot")}</p>
 
       {sniField}
       {errorLine}
@@ -626,4 +528,228 @@ function lossOf(c: BenchCandidate): number {
   const l = c.latency;
   if (!l || l.sent === 0) return 0;
   return (100 * Math.max(0, l.sent - l.received)) / l.sent;
+}
+
+/** A candidate's name in a chart or table: its transport, and what sets it apart (the direction, the path). */
+function shortName(t: T, c: BenchCandidate): string {
+  const path = c.path === "ipv6" ? " v6" : isPrivatePath(c.path) ? ` ${kindLabel(c.path)}` : "";
+  return `${benchLabel(c.transport)}${path}${c.sni ? " SNI" : ""} · ${t(`bench.mode.${c.mode}`)}`;
+}
+
+/** The order of a live run: the measured ones by speed, the one being measured, what got through, what is being probed or waits, what failed. */
+function liveOrder(cands: BenchCandidate[]): BenchCandidate[] {
+  const rank = (c: BenchCandidate) =>
+    c.download_mbps != null ? 0 : c.state === "speed" ? 1 : c.state === "ok" ? 2 : c.state === "probe" ? 3 : c.state === "wait" ? 4 : c.state === "fail" ? 5 : 6;
+  return [...cands].sort((a, b) => rank(a) - rank(b) || (speedOf(b) ?? 0) - (speedOf(a) ?? 0) || (a.latency?.p50_ms ?? 1e9) - (b.latency?.p50_ms ?? 1e9));
+}
+
+/**
+ * Download and upload of every candidate measured so far, as columns: it grows while the run goes on (the one
+ * being measured shows as a pulsing column), and stays with the result.
+ */
+function BenchChart({ cands, live = false }: { cands: BenchCandidate[]; live?: boolean }) {
+  const { t, num } = useApp();
+  const shown = liveOrder(cands).filter((c) => c.download_mbps != null || (live && c.state === "speed"));
+  if (!shown.length) {
+    return live ? (
+      <div className="bench-chart is-empty">
+        <span className="small muted">{t("bench.chart.wait")}</span>
+      </div>
+    ) : null;
+  }
+  const top = Math.max(1, ...shown.flatMap((c) => [c.download_mbps ?? 0, c.upload_mbps ?? 0]));
+  // A round top for the scale: 1, 2 or 5 times a power of ten.
+  const step = 10 ** Math.floor(Math.log10(top));
+  const scale = [1, 2, 5, 10].map((m) => m * step).find((v) => v >= top) ?? top;
+  const [W, H, left, bottom, topPad] = [Math.max(480, 40 + shown.length * 54), 210, 40, 58, 12];
+  const plot = H - bottom - topPad;
+  const y = (v: number) => topPad + plot - (Math.min(v, scale) / scale) * plot;
+  const col = (W - left) / shown.length;
+  const bar = Math.min(16, col / 3);
+  return (
+    <figure className="bench-chart" aria-label={t("bench.chart.title")}>
+      <figcaption className="bench-chart-key small">
+        <span>
+          <i className="k-down" aria-hidden="true" />
+          {t("bench.m.down")}
+        </span>
+        <span>
+          <i className="k-up" aria-hidden="true" />
+          {t("bench.m.up")}
+        </span>
+        <span className="muted" dir="ltr">
+          Mbps
+        </span>
+      </figcaption>
+      <div className="bench-chart-scroll" dir="ltr">
+        <svg viewBox={`0 0 ${W} ${H}`} style={{ minWidth: W, maxWidth: W * 1.25 }} role="img">
+          {[0, 0.25, 0.5, 0.75, 1].map((f) => (
+            <g key={f}>
+              <line className="grid" x1={left} x2={W} y1={y(scale * f)} y2={y(scale * f)} />
+              <text className="tick" x={left - 6} y={y(scale * f) + 4} textAnchor="end">
+                {num(scale * f, scale * f < 10 && f > 0 ? 1 : 0)}
+              </text>
+            </g>
+          ))}
+          {shown.map((c, i) => {
+            const x = left + i * col + col / 2;
+            const measuring = c.download_mbps == null;
+            const d = c.download_mbps ?? 0;
+            const u = c.upload_mbps ?? 0;
+            return (
+              <g key={c.key} className={measuring ? "is-measuring" : undefined}>
+                <title>{`${shortName(t, c)}: ↓ ${num(d, 1)} ↑ ${num(u, 1)} Mbps`}</title>
+                {measuring ? (
+                  <rect className="b-live" x={x - bar} y={y(scale * 0.35)} width={bar * 2 + 2} height={y(0) - y(scale * 0.35)} rx={3} />
+                ) : (
+                  <>
+                    <rect className="b-down" x={x - bar - 1} y={y(d)} width={bar} height={Math.max(1, y(0) - y(d))} rx={3} />
+                    <rect className="b-up" x={x + 1} y={y(u)} width={bar} height={Math.max(1, y(0) - y(u))} rx={3} />
+                    <text className="val" x={x - bar / 2 - 1} y={y(d) - 4} textAnchor="middle">
+                      {num(d, d < 10 ? 1 : 0)}
+                    </text>
+                  </>
+                )}
+                <text className="lbl" x={x} y={H - bottom + 16} textAnchor="end" transform={`rotate(-35 ${x} ${H - bottom + 16})`}>
+                  {benchLabel(c.transport)}
+                  {c.path === "ipv6" ? " v6" : isPrivatePath(c.path) ? ` ${c.path === "vxlan" ? "VX" : kindLabel(c.path)}` : ""}
+                  {c.mode === "reverse" ? " ⟲" : " →"}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+      {live && <p className="small muted bench-chart-note">{t("bench.chart.note")}</p>}
+    </figure>
+  );
+}
+
+/**
+ * Every candidate in one table, with all it measured: download and upload (with a bar against the fastest), the
+ * round trip, jitter, loss and the round trip while data moves, and its score. While a run goes on, its rows fill
+ * in as each candidate is measured.
+ */
+function BenchTable({
+  cands,
+  live = false,
+  ranked = false,
+  names,
+  action,
+}: {
+  cands: BenchCandidate[];
+  live?: boolean;
+  ranked?: boolean;
+  names: Map<string, string>;
+  action?: (c: BenchCandidate) => ReactNode;
+}) {
+  const { t, num } = useApp();
+  const rows = live ? liveOrder(cands) : cands;
+  const fastest = Math.max(1, ...cands.flatMap((c) => [c.download_mbps ?? 0, c.upload_mbps ?? 0]));
+  const ms = (v: number | undefined | null) => (v != null ? num(v, v < 10 ? 1 : 0) : "—");
+  const speed = (v: number | null, c: BenchCandidate, kind: "down" | "up") =>
+    v != null ? (
+      <>
+        <b className="num">{num(v, v < 10 ? 1 : 0)}</b>
+        <span className={`bench-tbar ${kind}`} aria-hidden="true">
+          <i style={{ width: `${Math.max(2, (v / fastest) * 100)}%` }} />
+        </span>
+      </>
+    ) : c.state === "speed" ? (
+      <span className="bench-tbar live" aria-label={t("bench.measuring")}>
+        <i />
+      </span>
+    ) : (
+      <span className="muted">—</span>
+    );
+  let pos = 0;
+  return (
+    <div className="bench-table-wrap">
+      <table className="bench-table">
+        <caption className="sr-only">{t("bench.all")}</caption>
+        <thead>
+          <tr>
+            <th scope="col" className="c-pos">
+              #
+            </th>
+            <th scope="col">{t("bench.col.method")}</th>
+            <th scope="col" className="c-num">
+              {t("bench.m.down")}
+            </th>
+            <th scope="col" className="c-num">
+              {t("bench.m.up")}
+            </th>
+            <th scope="col" className="c-num">
+              {t("bench.m.rtt")}
+            </th>
+            <th scope="col" className="c-num">
+              {t("bench.m.jitter")}
+            </th>
+            <th scope="col" className="c-num">
+              {t("bench.m.loss")}
+            </th>
+            <th scope="col" className="c-num">
+              {t("bench.m.loaded")}
+            </th>
+            <th scope="col" className="c-num">
+              {t("bench.col.score")}
+            </th>
+            {action && <th scope="col" className="sr-only-th" />}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((c) => {
+            const failed = c.state === "fail" || c.state === "skip";
+            const n = ranked && c.score != null ? ++pos : null;
+            return (
+              <tr key={c.key} className={`st-${c.state}`}>
+                <td className="c-pos num">
+                  {n != null ? (
+                    num(n)
+                  ) : c.state === "fail" ? (
+                    <Icon name="x" size={14} />
+                  ) : c.state === "probe" || c.state === "speed" ? (
+                    <span className="bench-spin" aria-hidden="true" />
+                  ) : c.state === "ok" ? (
+                    <Icon name="check" size={14} />
+                  ) : (
+                    <span className="bench-glyph" aria-hidden="true" />
+                  )}
+                </td>
+                <th scope="row" className="c-method">
+                  <span className="bench-t mono" dir="ltr">
+                    {benchLabel(c.transport)}
+                  </span>
+                  <span className="bench-chips">
+                    <span className="tag">{t(`bench.mode.${c.mode}`)}</span>
+                    <PathTags c={c} />
+                  </span>
+                </th>
+                {failed ? (
+                  <td className="c-why small" colSpan={7}>
+                    {c.state === "skip" ? t("bench.st.skip") : reason(t, c.error, names)}
+                  </td>
+                ) : c.state === "wait" || c.state === "probe" ? (
+                  <td className="c-why small muted" colSpan={7}>
+                    {t(`bench.st.${c.state}`)}
+                  </td>
+                ) : (
+                  <>
+                    <td className="c-num c-speed">{speed(c.download_mbps, c, "down")}</td>
+                    <td className="c-num c-speed">{speed(c.upload_mbps, c, "up")}</td>
+                    <td className="c-num num">{ms(c.latency?.p50_ms)}</td>
+                    <td className="c-num num">{ms(c.latency?.jitter_ms)}</td>
+                    <td className="c-num num">{c.latency ? t("bench.pctOf", { n: num(lossOf(c), 0) }) : "—"}</td>
+                    <td className="c-num num">{ms(c.loaded?.p50_ms)}</td>
+                    <td className="c-num">{c.score != null ? <b className={`bench-score-n ${tone(c.score)}`}>{num(c.score)}</b> : <span className="muted">—</span>}</td>
+                  </>
+                )}
+                {action && <td className="c-act">{action(c)}</td>}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
 }

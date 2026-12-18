@@ -55,6 +55,10 @@ pub struct AgentConfig {
     /// Reverse: listen here for the panel (`0.0.0.0:PORT`) instead of dialing `panel`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listen: Option<String>,
+    /// The ways to the panel, in the order they are tried (see `crate::wire::Route`);
+    /// none: the panel's address, directly (as before routes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<crate::wire::Route>,
 }
 
 fn default_kariz_dir() -> PathBuf {
@@ -75,7 +79,18 @@ impl AgentConfig {
             release_key: None,
             transport: code.x.clone(),
             listen: code.l.clone(),
+            routes: code.r.iter().filter(|r| r.valid()).cloned().collect(),
         }
+    }
+
+    /// The routes to try, in order: the ones it was given that it can use, else the
+    /// panel's address directly.
+    pub fn routes(&self) -> Vec<crate::wire::Route> {
+        let mut out: Vec<_> = self.routes.iter().filter(|r| r.valid()).cloned().collect();
+        if out.is_empty() {
+            out.push(crate::wire::Route::direct());
+        }
+        out
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -161,7 +176,17 @@ pub struct Agent {
     sampler: Mutex<Sampler>,
     services: Arc<dyn Services>,
     net: crate::net::Net,
+    /// The network boost; the values from before it are kept beside the settings.
+    boost: Arc<crate::boost::Boost>,
     update: crate::agent_update::AgentUpdate,
+    /// Whether the links' watch ([`Agent::watch_links`]) runs.
+    watching: std::sync::atomic::AtomicBool,
+    /// The way the link to the panel came by now (`Health::via`).
+    via: Mutex<Option<String>>,
+    /// The last check of each route, with when it was made.
+    checks: Mutex<Vec<(crate::wire::RouteCheck, std::time::Instant)>>,
+    /// Whether the routes' checks ([`Agent::check_routes_every`]) run.
+    checking: std::sync::atomic::AtomicBool,
 }
 
 impl Agent {
@@ -217,6 +242,9 @@ impl Agent {
                 (!path.as_os_str().is_empty()).then(|| path.with_file_name("net.toml")),
                 exec,
             ),
+            boost: Arc::new(crate::boost::Boost::system(
+                path.with_file_name("boost-before.toml"),
+            )),
             update: crate::agent_update::AgentUpdate::new(
                 path.with_file_name("updates"),
                 path.to_path_buf(),
@@ -227,7 +255,37 @@ impl Agent {
                     .with_file_name("kariz"),
                 launcher,
             ),
+            watching: std::sync::atomic::AtomicBool::new(false),
+            via: Mutex::new(None),
+            checks: Mutex::default(),
+            checking: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Starts the watch of this server's private network links (once; later calls do
+    /// nothing): every [`crate::linkwatch::EVERY`] the far end of each link is pinged
+    /// across it, and [`Request::Health`] says which answer.
+    pub fn watch_links(self: &Arc<Self>) {
+        if self
+            .watching
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let agent = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(agent) = agent.upgrade() {
+                agent.net.watch_round().await;
+                drop(agent);
+                tokio::time::sleep(crate::linkwatch::EVERY).await;
+            }
+        });
+    }
+
+    /// Whether the far end of each private network link answers (the panel's own server
+    /// adds it to its health, sampled without a request).
+    pub fn links_alive(&self) -> Vec<crate::wire::LinkAlive> {
+        self.net.alive()
     }
 
     fn config(&self) -> AgentConfig {
@@ -356,6 +414,7 @@ impl Agent {
                     hostname: collect::hostname(),
                     version: crate::version().to_owned(),
                     arch: std::env::consts::ARCH.to_owned(),
+                    probe: false,
                 })
             }
             Request::Enroll { id, key } => {
@@ -389,6 +448,12 @@ impl Agent {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .sample();
+                let health = crate::wire::Health {
+                    links: self.net.alive(),
+                    via: self.via.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+                    route_checks: self.route_checks(),
+                    ..health
+                };
                 to_json(&health)
             }
             Request::Tunnels => {
@@ -445,6 +510,42 @@ impl Agent {
             Request::NetSync { links } => ack(self.net.sync(links).await),
             Request::NetPing { name } => to_json(&self.net.ping(&name).await),
             Request::NetStatus => to_json(&self.net.status().await),
+            Request::Routes { routes } => {
+                let saved = if routes.iter().all(crate::wire::Route::valid) {
+                    let mut c = self.config.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut next = c.clone();
+                    let changed = next.routes != routes;
+                    next.routes = routes;
+                    let saved = next.save(&self.path).map(|()| *c = next);
+                    // A new list starts from its top next time, not from the way that got
+                    // through last.
+                    if saved.is_ok() && changed {
+                        let _ = std::fs::remove_file(self.path.with_file_name(TRANSPORT_FILE));
+                    }
+                    saved
+                } else {
+                    Err(anyhow::anyhow!("a route is not valid"))
+                };
+                ack(saved)
+            }
+            Request::RoutesCheck => {
+                self.check_routes().await;
+                to_json(&self.route_checks())
+            }
+            Request::Boost => {
+                let boost = self.boost.clone();
+                match tokio::task::spawn_blocking(move || boost.status()).await {
+                    Ok(state) => to_json(&state),
+                    Err(e) => ack(Err(anyhow::anyhow!("{e}"))),
+                }
+            }
+            Request::BoostSet { on } => {
+                let boost = self.boost.clone();
+                match tokio::task::spawn_blocking(move || boost.set(on)).await {
+                    Ok(state) => to_json(&state),
+                    Err(e) => ack(Err(anyhow::anyhow!("{e}"))),
+                }
+            }
             Request::NetPmtu { remote } => to_json(&crate::wire::PmtuReply {
                 mtu: self.net.path_mtu(&remote).await,
             }),
@@ -640,7 +741,9 @@ impl Agent {
                 "the agent has no join code and no identity: run `kariz-panel agent --join CODE`"
             );
         }
-        // The private network links this server had come back with the agent.
+        // The private network links this server had come back with the agent, and are
+        // watched from now on.
+        self.watch_links();
         for (name, result) in self.net.restore().await {
             match result {
                 Ok(()) => info!(link = %name, "a private network link is up"),
@@ -652,57 +755,93 @@ impl Agent {
         if let Some(listen) = c.listen.clone() {
             return self.listen_for_panel(&listen).await;
         }
-        // One transport if the join code named it, else all of them in turn.
-        let kinds: Vec<_> = kariz::link::LINK_TRANSPORTS
-            .into_iter()
-            .filter(|k| !matches!(c.transport.as_deref(), Some(t) if t != k.name()))
-            .collect();
-        if kinds.is_empty() {
+        let attempts = attempts(&c)?;
+        if attempts.is_empty() {
             bail!(
                 "unknown transport {:?} in the agent's settings",
                 c.transport.unwrap_or_default()
             );
         }
+        self.check_routes_every();
+        // Where to start: the way that got through last (an agent before routes kept only
+        // the transport's name), else the first.
         let chosen = self.path.with_file_name(TRANSPORT_FILE);
-        let mut at = std::fs::read_to_string(&chosen)
-            .ok()
-            .and_then(|t| kinds.iter().position(|k| k.name() == t.trim()))
+        let saved = std::fs::read_to_string(&chosen).unwrap_or_default();
+        let saved = saved.trim();
+        let mut at = attempts
+            .iter()
+            .position(|a| a.label == saved || a.label == format!("direct/{saved}"))
             .unwrap_or(0);
+        // The way that last kept a link up: it is given a second chance before the next
+        // way is tried; any other is left after one failure, so a dead route is passed by
+        // quickly.
+        let mut last_good: Option<usize> = None;
         let mut misses = 0u32;
         let mut backoff = Duration::from_secs(1);
         loop {
-            let kind = kinds[at];
-            // wss and quic are on the port after the agents port, the others on it.
-            let addr = &kariz::link::address_for(&c.panel, kind)?;
-            let dialer = kariz::link::Dialer::via(addr, &c.link_token, kind)?;
+            let attempt = attempts[at].clone();
+            let dialer = attempt.dialer(&c.link_token)?;
             match dialer.connect(Side::Server).await {
                 Ok(session) => {
-                    info!(panel = %addr, transport = kind.name(), "connected to the panel");
+                    info!(panel = %attempt.addr, via = %attempt.label, "connected to the panel");
                     crate::agent_update::touch(&self.path.with_file_name("connected"));
+                    self.set_via(Some(attempt.label.clone()));
                     let started = std::time::Instant::now();
-                    let (asked, why) = self
-                        .serve_with(session, || {
-                            // This transport gets through: the one to start with next time.
-                            if at != 0 || chosen.exists() {
-                                let _ = std::fs::write(&chosen, kind.name());
+                    // Ways before this one in the list: while one is down, this link is a
+                    // fallback, and the agent moves back as soon as one gets through.
+                    let better: Vec<Attempt> = attempts
+                        .iter()
+                        .filter(|a| a.route < attempt.route)
+                        .cloned()
+                        .collect();
+                    let first = at == 0;
+                    // A direct way is kept as its transport's name alone, as an agent before
+                    // routes kept it (so either reads the other's).
+                    let remember = if attempt.def.kind == crate::wire::RouteKind::Direct {
+                        attempt.kind.name().to_owned()
+                    } else {
+                        attempt.label.clone()
+                    };
+                    let served = self.serve_with(session, || {
+                        // This way gets through: the one to start with next time.
+                        if !first || chosen.exists() {
+                            let _ = std::fs::write(&chosen, &remember);
+                        }
+                    });
+                    let (asked, why) = if better.is_empty() {
+                        served.await
+                    } else {
+                        tokio::select! {
+                            done = served => done,
+                            back = self.find_better(&better) => {
+                                self.set_via(None);
+                                info!(via = %back.label, "a way earlier in the list gets through again; moving back to it");
+                                at = attempts.iter().position(|a| a.label == back.label).unwrap_or(0);
+                                misses = 0;
+                                backoff = Duration::from_secs(1);
+                                continue;
                             }
-                        })
-                        .await;
+                        }
+                    };
+                    self.set_via(None);
                     warn!(
-                        transport = kind.name(),
+                        via = %attempt.label,
                         requests = asked,
                         secs = started.elapsed().as_secs(),
                         reason = %why,
                         "the link to the panel ended; reconnecting"
                     );
                     if asked >= GOOD_LINK {
+                        last_good = Some(at);
                         misses = 0;
                         backoff = Duration::from_secs(1);
                     } else {
                         misses += 1;
                         if asked == 0 && self.config().id.is_some() {
                             warn!(
-                                "the panel asked this server nothing: the link is stalled on                                  the way, or the panel does not know this server (removed, or                                  reinstalled; then delete agent.toml and join with a new code)"
+                                "the panel asked this server nothing: the link is stalled on \
+                                 the way, or the panel does not know this server (removed, or \
+                                 reinstalled; then delete agent.toml and join with a new code)"
                             );
                         }
                     }
@@ -711,23 +850,257 @@ impl Agent {
                     }
                 }
                 Err(e) => {
-                    warn!(transport = kind.name(), error = %e, "could not connect to the panel");
+                    warn!(via = %attempt.label, error = %e, "could not connect to the panel");
                     misses += 1;
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                 }
             }
-            // A transport that keeps failing is swapped for the next one, round and round,
-            // so a network that stalls TCP (or blocks UDP) is got around without anyone
-            // having to choose.
-            if misses >= MISSES_BEFORE_SWITCH && kinds.len() > 1 {
+            // A way that keeps failing is swapped for the next one, round and round, so a
+            // network that stalls TCP (or blocks UDP, or a CDN) is got around without
+            // anyone having to choose.
+            let needed = if last_good == Some(at) {
+                MISSES_BEFORE_SWITCH
+            } else {
+                1
+            };
+            if misses >= needed && attempts.len() > 1 {
                 misses = 0;
-                at = (at + 1) % kinds.len();
+                at = (at + 1) % attempts.len();
                 backoff = Duration::from_secs(1);
-                info!(
-                    transport = kinds[at].name(),
-                    "trying another transport to the panel"
-                );
+                info!(via = %attempts[at].label, "trying another way to the panel");
+            }
+        }
+    }
+}
+
+/// One way to try the panel: a route, and the link transport over it.
+#[derive(Debug, Clone)]
+struct Attempt {
+    /// Its route's place in the list.
+    route: usize,
+    /// `direct/tcpmux`, `cloudflare (cdn.example.com)`, `proxy (127.0.0.1:1080)/wss`.
+    label: String,
+    kind: kariz::config::TransportKind,
+    /// What is dialed.
+    addr: String,
+    def: crate::wire::Route,
+}
+
+impl Attempt {
+    fn dialer(&self, token: &str) -> Result<kariz::link::Dialer> {
+        use crate::wire::RouteKind;
+        Ok(match self.def.kind {
+            RouteKind::Direct => kariz::link::Dialer::via(&self.addr, token, self.kind)?,
+            RouteKind::Cloudflare | RouteKind::Arvan => kariz::link::Dialer::via_cdn(
+                &self.addr,
+                token,
+                self.def.domain.as_deref().unwrap_or_default(),
+            )?,
+            RouteKind::Proxy => kariz::link::Dialer::via_proxy(
+                &self.addr,
+                token,
+                self.kind,
+                self.def.proxy.as_deref().unwrap_or_default(),
+            )?,
+        })
+    }
+}
+
+/// Every way to try, in order: each route, and over a direct one every link transport (or
+/// the one the join code named), over a proxy `tcpmux` then `wss`, over a CDN `wss`.
+fn attempts(c: &AgentConfig) -> Result<Vec<Attempt>> {
+    use crate::wire::RouteKind;
+    use kariz::config::TransportKind;
+    let mut out = Vec::new();
+    for (i, r) in c.routes().into_iter().enumerate() {
+        match r.kind {
+            RouteKind::Direct => {
+                for kind in kariz::link::LINK_TRANSPORTS
+                    .into_iter()
+                    .filter(|k| !matches!(c.transport.as_deref(), Some(t) if t != k.name()))
+                {
+                    out.push(Attempt {
+                        route: i,
+                        label: format!("direct/{}", kind.name()),
+                        kind,
+                        addr: kariz::link::address_for(&c.panel, kind)?,
+                        def: r.clone(),
+                    });
+                }
+            }
+            RouteKind::Cloudflare | RouteKind::Arvan => out.push(Attempt {
+                route: i,
+                label: r.label(),
+                kind: TransportKind::Wss,
+                addr: r.addr.clone().unwrap_or_default(),
+                def: r.clone(),
+            }),
+            RouteKind::Proxy => {
+                for kind in [TransportKind::Tcpmux, TransportKind::Wss] {
+                    out.push(Attempt {
+                        route: i,
+                        label: format!("{}/{}", r.label(), kind.name()),
+                        kind,
+                        addr: kariz::link::address_for(&c.panel, kind)?,
+                        def: r.clone(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the panel can be reached this way: a link is set up and the panel's hello is
+/// answered as a check only, so the panel lets the link go and the agent's working link
+/// stays. Returns how long the link took to set up.
+async fn probe(c: AgentConfig, attempt: Attempt) -> Result<Duration> {
+    let started = std::time::Instant::now();
+    let dialer = attempt.dialer(&c.link_token)?;
+    let session = tokio::time::timeout(PROBE_WAIT, dialer.connect(Side::Server))
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out"))??;
+    let took = started.elapsed();
+    let (stream, syn) = tokio::time::timeout(PROBE_WAIT, session.accept())
+        .await
+        .map_err(|_| anyhow::anyhow!("the panel did not say hello"))?
+        .ok_or_else(|| anyhow::anyhow!("the panel closed the link"))?;
+    let Ok(Request::Hello { challenge }) = serde_json::from_slice::<Request>(&syn) else {
+        session.close();
+        bail!("the panel did not say hello");
+    };
+    let reply = to_json(&HelloReply {
+        id: c.id.clone(),
+        proof: c.key.as_deref().and_then(|k| proof(k, &challenge)),
+        join: None,
+        hostname: collect::hostname(),
+        version: crate::version().to_owned(),
+        arch: std::env::consts::ARCH.to_owned(),
+        probe: true,
+    });
+    let _ = stream.send(Bytes::from(reply)).await;
+    let _ = stream.finish();
+    // The panel closes the link once it has read the answer.
+    let _ = tokio::time::timeout(Duration::from_secs(3), session.closed()).await;
+    session.close();
+    Ok(took)
+}
+
+/// How often a fallback link looks for a way earlier in the list again.
+const BETTER_EVERY: Duration = Duration::from_secs(300);
+/// How often every route is checked, and the first time after the agent starts.
+const CHECK_EVERY: Duration = Duration::from_secs(3600);
+const FIRST_CHECK: Duration = Duration::from_secs(120);
+/// The most a route's check may take, setting up the link and the panel's hello.
+const PROBE_WAIT: Duration = Duration::from_secs(25);
+
+impl Agent {
+    fn set_via(&self, via: Option<String>) {
+        *self.via.lock().unwrap_or_else(|e| e.into_inner()) = via;
+    }
+
+    /// The routes' last checks, with their age.
+    fn route_checks(&self) -> Vec<crate::wire::RouteCheck> {
+        self.checks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(c, at)| crate::wire::RouteCheck {
+                ago: at.elapsed().as_secs(),
+                ..c.clone()
+            })
+            .collect()
+    }
+
+    async fn probe(&self, attempt: &Attempt) -> Result<Duration> {
+        probe(self.config(), attempt.clone()).await
+    }
+
+    /// Checks every route now (each way of it until one gets through), all at once.
+    async fn check_routes(&self) {
+        let c = self.config();
+        let Ok(all) = attempts(&c) else {
+            return;
+        };
+        let mut tasks = tokio::task::JoinSet::new();
+        for (i, r) in c.routes().into_iter().enumerate() {
+            let ways: Vec<Attempt> = all.iter().filter(|a| a.route == i).cloned().collect();
+            let c = c.clone();
+            tasks.spawn(async move {
+                let mut error = None;
+                for a in ways {
+                    let label = a.label.clone();
+                    match probe(c.clone(), a).await {
+                        Ok(took) => {
+                            return (
+                                i,
+                                crate::wire::RouteCheck {
+                                    route: r.label(),
+                                    kind: r.kind,
+                                    ok: true,
+                                    ms: Some(took.as_millis() as u64),
+                                    error: None,
+                                    ago: 0,
+                                },
+                            )
+                        }
+                        Err(e) => error = Some(format!("{label}: {e:#}")),
+                    }
+                }
+                (
+                    i,
+                    crate::wire::RouteCheck {
+                        route: r.label(),
+                        kind: r.kind,
+                        ok: false,
+                        ms: None,
+                        error,
+                        ago: 0,
+                    },
+                )
+            });
+        }
+        let mut done = Vec::new();
+        while let Some(Ok(one)) = tasks.join_next().await {
+            done.push(one);
+        }
+        done.sort_by_key(|(i, _)| *i);
+        let now = std::time::Instant::now();
+        *self.checks.lock().unwrap_or_else(|e| e.into_inner()) =
+            done.into_iter().map(|(_, c)| (c, now)).collect();
+    }
+
+    /// Checks the routes every hour, when there is more than the direct one (started
+    /// once).
+    fn check_routes_every(self: &Arc<Self>) {
+        if self
+            .checking
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let agent = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(FIRST_CHECK).await;
+            loop {
+                if agent.config().routes().len() > 1 {
+                    agent.check_routes().await;
+                }
+                tokio::time::sleep(CHECK_EVERY).await;
+            }
+        });
+    }
+
+    /// Waits until one of `better` (ways earlier in the list than the link's) gets through
+    /// again, trying them every [`BETTER_EVERY`]; returns it.
+    async fn find_better(&self, better: &[Attempt]) -> Attempt {
+        loop {
+            tokio::time::sleep(BETTER_EVERY).await;
+            for a in better {
+                if self.probe(a).await.is_ok() {
+                    return a.clone();
+                }
             }
         }
     }
@@ -915,6 +1288,7 @@ mod tests {
             x: None,
             g: None,
             l: None,
+            r: Vec::new(),
         };
         let config = enroll_from_code(&join::encode(&code), &path).unwrap();
         assert_eq!(config.join.as_deref(), Some(code.j.as_str()));
@@ -1004,6 +1378,7 @@ target = \"127.0.0.1:443\"
             x: None,
             g: None,
             l: None,
+            r: Vec::new(),
         });
         config.kariz_dir = dir.path().to_path_buf();
         let agent = Agent::new(&dir.path().join("agent.toml"), config);
@@ -1089,6 +1464,7 @@ target = \"127.0.0.1:443\"
             x: None,
             g: None,
             l: None,
+            r: Vec::new(),
         });
         config.kariz_dir = dir.path().to_path_buf();
         let agent = Agent::new(&dir.path().join("agent.toml"), config);

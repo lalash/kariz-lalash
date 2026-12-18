@@ -125,6 +125,69 @@ async fn stopped(handles: Listeners) {
 }
 
 impl Hub {
+    /// Listens for agents behind a CDN on [`crate::routes::CDN_PORT`] while the panel has a
+    /// domain, and stops when it has none: `wss`, with the domain's Let's Encrypt
+    /// certificate for the name the CDN asks for (else the panel's own, which Cloudflare's
+    /// "Full" mode takes). Called at start and when the domains change.
+    pub async fn cdn_listen(self: &Arc<Self>) {
+        let want = self.routes.domains().is_ok_and(|d| !d.is_empty());
+        let running = !self
+            .cdn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        if want == running {
+            return;
+        }
+        if !want {
+            let handles = std::mem::take(&mut *self.cdn.lock().unwrap_or_else(|e| e.into_inner()));
+            stopped(handles).await;
+            tracing::info!(
+                port = crate::routes::CDN_PORT,
+                "no domain: stopped listening for agents behind a CDN"
+            );
+            return;
+        }
+        let Some(listen) = self
+            .ports
+            .listen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        let Ok(token) = self.link_token() else {
+            return;
+        };
+        let addr = listen.with_port(crate::routes::CDN_PORT);
+        let mut handles = Vec::new();
+        let mut last = None;
+        for one in crate::agent::listen_addresses(&addr) {
+            match Acceptor::bind_wss_named(
+                &one,
+                &token,
+                &listen.cert,
+                &listen.key,
+                Path::new(crate::routes::CERT_DIR),
+            )
+            .await
+            {
+                Ok(acceptor) => {
+                    tracing::info!(address = %one, "listening for agents behind a CDN");
+                    handles.push(tokio::spawn(self.clone().serve_agents(acceptor)));
+                }
+                // `[::]` takes IPv4 too where the system lets it: then `0.0.0.0` is taken.
+                Err(e) => last = Some(e),
+            }
+        }
+        if handles.is_empty() {
+            let e = last.map(|e| e.to_string()).unwrap_or_default();
+            tracing::warn!(address = %addr, error = %e, "cannot listen for agents behind a CDN");
+        }
+        *self.cdn.lock().unwrap_or_else(|e| e.into_inner()) = handles;
+    }
+
     /// Remembers where the panel listens for agents (it does once it starts).
     pub fn set_agent_listen(&self, listen: AgentListen) {
         *self.ports.listen.lock().unwrap_or_else(|e| e.into_inner()) = Some(listen);

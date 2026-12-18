@@ -226,6 +226,17 @@ const MIGRATIONS: &[&str] = &[
          label TEXT NOT NULL DEFAULT '',
          position INTEGER
      );",
+    // The panel's domains on CDNs, and each server's ways to the panel (`crate::routes`).
+    "CREATE TABLE domains (
+         id TEXT PRIMARY KEY,
+         name TEXT NOT NULL UNIQUE,
+         kind TEXT NOT NULL,
+         clean_ip TEXT NOT NULL DEFAULT '',
+         port INTEGER NOT NULL,
+         created INTEGER NOT NULL
+     );
+     CREATE TABLE server_routes (server TEXT PRIMARY KEY, routes TEXT NOT NULL);
+     ALTER TABLE joins ADD COLUMN routes TEXT NOT NULL DEFAULT '';",
 ];
 
 /// A shared handle to the database. SQLite calls are short, so one connection behind a

@@ -73,7 +73,7 @@ jobs:
         run: |
           name="kariz-$GITHUB_REF_NAME-${{ matrix.arch }}-linux"
           mkdir "$name"
-          cp "target/${{ matrix.target }}/release/kariz" "target/${{ matrix.target }}/release/kariz-panel" README.md README_FA.md CHANGELOG.md "$name/"
+          cp "target/${{ matrix.target }}/release/kariz" "target/${{ matrix.target }}/release/kariz-panel" README.md README_FA.md CHANGELOG.md LICENSE NOTICE "$name/"
           cp -r configs systemd scripts assets "$name/"
           tar czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"

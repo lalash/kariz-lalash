@@ -16,6 +16,7 @@ mod auto;
 mod channel;
 mod entry;
 mod exit;
+mod gre;
 mod limit;
 mod listen;
 mod relay;
@@ -28,6 +29,11 @@ use config::{Config, Role};
 
 /// Runs one side of the tunnel until a fatal error occurs.
 pub async fn run(config: Config) -> anyhow::Result<()> {
+    // A `gre` tunnel is carried by the kernel: this side keeps its forwarding rules and
+    // watches the link (`gre.rs`).
+    if config.tunnel.transport == config::TransportKind::Gre {
+        return gre::run(config).await;
+    }
     match config.role {
         Role::Entry => entry::run(config).await,
         Role::Exit => exit::run(config).await,

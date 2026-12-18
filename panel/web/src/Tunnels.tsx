@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { ApiError, api, isPrivatePath } from "./api";
-import type { ServerInfo } from "./api";
+import { ApiError, api, isPrivatePath, kindLabel } from "./api";
+import type { Link, ServerInfo } from "./api";
 import { pairTunnels, rateParts } from "./derive";
 import type { Tunnel, TunnelState } from "./derive";
 import { useApp } from "./store";
@@ -205,10 +205,18 @@ function StateBadge({ state }: { state: TunnelState }) {
   );
 }
 
-function SideFacts({ side, label }: { side: Tunnel["entry"]; label: string }) {
+/** A side's own address on the private network link a tunnel runs over, with the link's interface and kind. */
+function linkAddrOf(link: Link | undefined, server: string): string | null {
+  if (!link) return null;
+  const own = link.a === server ? link.addr_a : link.b === server ? link.addr_b : null;
+  return own ? `${own} · ${link.ifname} · ${kindLabel(link.kind)}` : null;
+}
+
+function SideFacts({ side, label, link }: { side: Tunnel["entry"]; label: string; link?: Link }) {
   const { t, num } = useApp();
   if (!side) return null;
   const s = side.tunnel.status;
+  const onLink = linkAddrOf(link, side.server.id);
   return (
     <div className="review-card">
       <h4>
@@ -235,6 +243,14 @@ function SideFacts({ side, label }: { side: Tunnel["entry"]; label: string }) {
           <>
             <dt>{t("enc.title")}</dt>
             <dd className={side.tunnel.encryption === "none" ? "err" : undefined}>{side.tunnel.transport === "quic" ? "TLS 1.3" : t(`enc.${side.tunnel.encryption}`)}</dd>
+          </>
+        )}
+        {onLink && (
+          <>
+            <dt>{t("td.linkAddr")}</dt>
+            <dd className="mono" dir="ltr">
+              {onLink}
+            </dd>
           </>
         )}
         {side.tunnel.listen && (
@@ -619,8 +635,8 @@ function TunnelPage({
           </Card>
           <Card title={t("td.sides")}>
             <div className="td-sides">
-              <SideFacts side={tunnel.entry} label={t("tun.side.entry")} />
-              <SideFacts side={tunnel.exit} label={t("tun.side.exit")} />
+              <SideFacts side={tunnel.entry} label={t("tun.side.entry")} link={overLink} />
+              <SideFacts side={tunnel.exit} label={t("tun.side.exit")} link={overLink} />
             </div>
           </Card>
         </div>

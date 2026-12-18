@@ -6,6 +6,7 @@
 //! variants. `tcpmux` is the `tcp` transport with mux on top, so it has no variant;
 //! `ws` and `wss` share the WebSocket code and differ only in the TLS layer.
 
+pub mod icmp;
 #[cfg(feature = "kcp")]
 pub mod kcp;
 #[cfg(not(feature = "kcp"))]
@@ -18,6 +19,7 @@ pub mod quic;
 mod quic_obfs;
 #[cfg(feature = "quic")]
 mod quic_wire;
+pub mod socks;
 pub mod tcp;
 pub mod tls;
 pub mod ws;
@@ -55,10 +57,10 @@ impl Settings {
     /// `kcp`: `[tunnel.kcp]` with the profile's defaults (`Config::kcp`). Paqet reuses
     /// those settings with its own packet key and carrier.
     pub fn new(tunnel: &TunnelConfig, kcp: crate::config::KcpConfig) -> Self {
-        let kcp = if tunnel.transport == TransportKind::Paqet {
-            kcp::KcpParams::new_paqet(tunnel, kcp)
-        } else {
-            kcp::KcpParams::new(tunnel, kcp)
+        let kcp = match tunnel.transport {
+            TransportKind::Paqet => kcp::KcpParams::new_paqet(tunnel, kcp),
+            TransportKind::Icmp => kcp::KcpParams::new_icmp(tunnel, kcp),
+            _ => kcp::KcpParams::new(tunnel, kcp),
         };
         Self {
             kind: tunnel.transport,
@@ -95,13 +97,19 @@ impl Listener {
                         "wss needs tunnel.tls.cert and tunnel.tls.key",
                     ));
                 };
-                Some(tls::acceptor(cert, key)?)
+                Some(tls::acceptor_named(
+                    cert,
+                    key,
+                    tls.and_then(|t| t.cert_dir.as_deref()),
+                )?)
             }
             _ => None,
         };
         match settings.kind {
-            TransportKind::Quic | TransportKind::Auto => return Err(not_a_stream_transport()),
-            TransportKind::Kcp | TransportKind::Paqet => {
+            TransportKind::Quic | TransportKind::Auto | TransportKind::Gre => {
+                return Err(not_a_stream_transport())
+            }
+            TransportKind::Kcp | TransportKind::Paqet | TransportKind::Icmp => {
                 let listener = kcp::KcpListener::bind(addr, &settings.kcp, tuning).await?;
                 return Ok(Self::Kcp(listener));
             }
@@ -112,7 +120,9 @@ impl Listener {
             TransportKind::Quic
             | TransportKind::Kcp
             | TransportKind::Paqet
-            | TransportKind::Auto => unreachable!("handled above"),
+            | TransportKind::Icmp
+            | TransportKind::Auto
+            | TransportKind::Gre => unreachable!("handled above"),
             TransportKind::Tcp | TransportKind::Tcpmux => Ok(Self::Tcp(tcp)),
             TransportKind::Ws | TransportKind::Wss => Ok(Self::Ws(
                 tcp,
@@ -230,15 +240,22 @@ pub struct WsDialer {
 
 impl Dialer {
     pub fn new(settings: &Settings, addr: &str, tuning: &Tuning) -> io::Result<Self> {
-        if matches!(settings.kind, TransportKind::Kcp | TransportKind::Paqet) {
+        if matches!(
+            settings.kind,
+            TransportKind::Kcp | TransportKind::Paqet | TransportKind::Icmp
+        ) {
             return Ok(Self::Kcp(kcp::KcpDialer::new(addr, &settings.kcp, tuning)));
         }
         let tcp = tcp::TcpTransportDialer::new(addr, tuning);
         let ws = settings.ws.as_ref();
         let (config, tls) = match settings.kind {
             TransportKind::Tcp | TransportKind::Tcpmux => return Ok(Self::Tcp(tcp)),
-            TransportKind::Quic | TransportKind::Auto => return Err(not_a_stream_transport()),
-            TransportKind::Kcp | TransportKind::Paqet => unreachable!("handled above"),
+            TransportKind::Quic | TransportKind::Auto | TransportKind::Gre => {
+                return Err(not_a_stream_transport())
+            }
+            TransportKind::Kcp | TransportKind::Paqet | TransportKind::Icmp => {
+                unreachable!("handled above")
+            }
             TransportKind::Ws => (ws::ClientConfig::new(ws, addr, "http", 80), None),
             TransportKind::Wss => {
                 // SNI: tls.sni, else the Host we send, else the host we dial.

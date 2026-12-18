@@ -400,10 +400,11 @@ fn print_summary(config: &Config) {
     let mux = config.mux();
     if mux.enabled {
         println!(
-            "  mux       : connections={} max_streams={} window={}B ping={}s coalesce={}",
+            "  mux       : connections={} max_streams={} window={}B (grows to {}B) ping={}s coalesce={}",
             mux.connections,
             mux.max_streams,
             mux.stream_window,
+            mux.max_stream_window,
             mux.ping_interval.as_secs(),
             if mux.coalesce { "on" } else { "off" }
         );

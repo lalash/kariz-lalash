@@ -1,0 +1,88 @@
+Kariz
+Copyright (C) 2026 Erfan-XRay
+https://github.com/Erfan-XRay/Kariz
+
+Licensed under the GNU Affero General Public License, version 3 (AGPL-3.0).
+See the LICENSE file for the full text.
+
+--------------------------------------------------------------------------------
+Work this project is based on
+--------------------------------------------------------------------------------
+
+Kariz takes features from two other AGPL-3.0 projects and rewrites them for
+Kariz. Their licenses require the following lines to stay visible and
+unaltered in this NOTICE file and in the README of every distribution:
+
+  Based on C-Tunnel by CIAUB
+  https://github.com/CIAUB/C-Tunnel
+
+  Based on BackPack by Amin Mohammadi (AminMGMT)
+  https://github.com/AminMGMT/BackPack
+
+"C-Tunnel" and "BackPack", their names and logos, are marks of their owners
+and are not licensed with this code. Kariz is a separate project with its own
+name. It is based on parts of their work and is not C-Tunnel or BackPack.
+
+--------------------------------------------------------------------------------
+Ported code
+--------------------------------------------------------------------------------
+
+Every file that carries code taken or ported from C-Tunnel or BackPack says so
+at its top, naming the project and the file it came from. Code that BackPack or
+C-Tunnel themselves took from other projects keeps the attribution those
+projects require; it is listed here when it is ported.
+
+From C-Tunnel (https://github.com/CIAUB/C-Tunnel):
+
+  src/gre.rs
+      scripts/ctunnel-kernel.sh (fw_apply, fw_clear: port forwards over a kernel
+      tunnel with DNAT/SNAT, MSS clamping, rules tagged with the tunnel's name)
+  panel/src/net.rs (the IPIP and FOU links: commands, Net::fou_listen)
+      scripts/ctunnel-kernel.sh (fou_args and the ipip tunnel with its FOU option:
+      the FOU port, encap fou encap-sport auto, the port closed with the tunnel)
+
+From BackPack (https://github.com/AminMGMT/BackPack):
+
+  src/gre.rs (the pings across the link)
+      internal/tunnel/l3/kernelgre_linux.go (runKernelGRE)
+
+  panel/src/linkwatch.rs
+      internal/tunnel/l3/kernelgre.go (liveness of a kernel GRE link) and
+      internal/manage/health/grecheck.go (greFirewallBlock)
+  panel/src/net.rs (Net::watch_round)
+      internal/tunnel/l3/kernelgre_linux.go (runKernelGRE's keepalive pings)
+  panel/src/netops.rs (recheck, recheck_mtus)
+      internal/tunnel/l3/kernelgre_linux.go (greProbeLoop)
+
+From neotunnel (https://github.com/neoauroraproject/neotunnel), under the MIT
+License:
+
+  panel/src/boost.rs (the list of kernel settings of the network boost)
+      internal/sysctl/sysctl.go (Boost)
+
+  Copyright (c) 2026 NeoAurora
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+--------------------------------------------------------------------------------
+Third-party components
+--------------------------------------------------------------------------------
+
+Libraries and fonts keep their own licenses: see Cargo.lock,
+panel/web/package-lock.json and design/fonts/.

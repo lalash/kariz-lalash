@@ -12,6 +12,10 @@ import { BackupDialog, RestoreDialog } from "./Extras";
 import { TelegramSection } from "./Telegram";
 import { AutoRestartDialog } from "./AutoRestart";
 import { ServerFixDialog } from "./ServerFix";
+import { BoostDialog } from "./Boost";
+import { DomainsCard, RoutesDialog, proxyOk, viaLabel } from "./Routes";
+import type { Domain } from "./api";
+import { describeError } from "./ops";
 import { useNetworks } from "./Networks";
 import { NewGreLinkFields, greJoinError, linkIpOk, networkOfKind, panelEnd } from "./GreLink";
 import { AgentPortField, agentPortError, agentPortOf, agentPortOk } from "./AgentPort";
@@ -464,7 +468,7 @@ function Meter({ label, pct }: { label: string; pct: number | null }) {
  * How a new server joins: its agent dials the panel over the internet (the panel's public address) or over a
  * private GRE link the panel sets up for it, or the panel dials the agent (reverse).
  */
-type JoinWay = "internet" | "gre" | "vxlan" | "reverse";
+type JoinWay = "internet" | "cloudflare" | "arvan" | "proxy" | "gre" | "vxlan" | "reverse";
 
 /** The port a reverse agent listens on, until another is typed. */
 const REVERSE_PORT = "29001";
@@ -475,6 +479,19 @@ function AddServer({ servers, agentsOn, onClose }: { servers: ServerInfo[]; agen
   const [name, setName] = useState("");
   const [host, setHost] = useState(location.hostname.replace(/^\[|\]$/g, ""));
   const [transport, setTransport] = useState<LinkTransport>("auto");
+  // Through a CDN (one of the panel's domains) or a SOCKS5 proxy first; the panel's address is the fallback.
+  const viaCdn = way === "cloudflare" || way === "arvan";
+  const [domains, setDomains] = useState<Domain[]>([]);
+  const [domainId, setDomainId] = useState("");
+  const [joinProxy, setJoinProxy] = useState("");
+  useEffect(() => {
+    api
+      .domains()
+      .then((r) => setDomains(r.domains))
+      .catch(() => {});
+  }, []);
+  const kindDomains = domains.filter((d) => d.kind === way);
+  const pickedDomain = kindDomains.find((d) => d.id === domainId) ?? kindDomains[0];
   // An agents port of its own (empty: the panel's).
   const [ownPort, setOwnPort] = useState("");
   // Over GRE: the new server's public IPv4 address, and the network its link takes its addresses from.
@@ -540,6 +557,14 @@ function AddServer({ servers, agentsOn, onClose }: { servers: ServerInfo[]; agen
         setRev({ addr: hostPort(rhost.trim().replace(/^\[|\]$/g, ""), rport.trim()), port: +rport });
         setCode(made.code);
         setLeft(made.valid_for);
+      } else if (viaCdn || way === "proxy") {
+        const made = await api.joinCode(name.trim() || undefined, host.trim(), "auto", undefined, {
+          route: way as "cloudflare" | "arvan" | "proxy",
+          domain: viaCdn ? pickedDomain?.id : undefined,
+          proxy: way === "proxy" ? joinProxy.trim() : undefined,
+        });
+        setCode(made.code);
+        setLeft(made.valid_for);
       } else {
         const made = await api.joinCode(name.trim() || undefined, host.trim(), transport, ownPort ? +ownPort : undefined);
         setCode(made.code);
@@ -550,6 +575,7 @@ function AddServer({ servers, agentsOn, onClose }: { servers: ServerInfo[]; agen
       else if (way === "reverse" && revGre && !portOk) setError(t("add.rev.err.input"));
       else if (way === "reverse" && revGre) setError(e instanceof ApiError ? greJoinError(t, e.code, names) : String(e));
       else if (way === "reverse") setError(e instanceof ApiError && e.code !== "bad_input" ? greJoinError(t, e.code, names) : t("add.rev.err.input"));
+      else if ((viaCdn || way === "proxy") && e instanceof ApiError && e.code !== "agents_off") setError(describeError(t, e.code, names));
       else if (e instanceof ApiError && agentPortError(t, e.code, names)) setError(agentPortError(t, e.code, names) ?? "");
       else setError(e instanceof ApiError && e.code === "agents_off" ? t("add.off") : t("add.bad"));
     } finally {
@@ -576,7 +602,17 @@ function AddServer({ servers, agentsOn, onClose }: { servers: ServerInfo[]; agen
   const ipOk = linkIpOk(ip);
   const portOk = /^\d+$/.test(rport) && +rport > 0 && +rport < 65535;
   const ready =
-    overLink ? ipOk && panelPublic !== null && agentPortOk(ownPort) : way === "reverse" ? (revGre ? ipOk && panelPublic !== null && portOk : reverseOk(rhost, rport)) : !!host.trim() && agentPortOk(ownPort);
+    overLink
+      ? ipOk && panelPublic !== null && agentPortOk(ownPort)
+      : way === "reverse"
+        ? revGre
+          ? ipOk && panelPublic !== null && portOk
+          : reverseOk(rhost, rport)
+        : viaCdn
+          ? !!host.trim() && !!pickedDomain
+          : way === "proxy"
+            ? !!host.trim() && proxyOk(joinProxy)
+            : !!host.trim() && agentPortOk(ownPort);
   // The panel needs no agents port of its own when it is the one that connects.
   const blocked = !agentsOn && way !== "reverse";
   const transportField = (help: string) => (
@@ -627,7 +663,7 @@ function AddServer({ servers, agentsOn, onClose }: { servers: ServerInfo[]; agen
           <div className="field">
             <span className="label">{t("add.way")}</span>
             <div className="join-ways" role="group" aria-label={t("add.way")}>
-              {(["internet", "gre", "vxlan", "reverse"] as JoinWay[]).map((w) => (
+              {(["internet", "cloudflare", "arvan", "proxy", "gre", "vxlan", "reverse"] as JoinWay[]).map((w) => (
                 <button
                   key={w}
                   type="button"
@@ -638,7 +674,7 @@ function AddServer({ servers, agentsOn, onClose }: { servers: ServerInfo[]; agen
                     setError("");
                   }}
                 >
-                  <Icon name={w === "gre" || w === "vxlan" ? "networks" : w === "reverse" ? "back" : "map"} size={18} />
+                  <Icon name={w === "gre" || w === "vxlan" ? "networks" : w === "reverse" ? "back" : w === "internet" ? "map" : "link"} size={18} />
                   <b>{t(`add.way.${w}`)}</b>
                   <span>{t(`add.way.${w}.d`)}</span>
                 </button>
@@ -685,6 +721,41 @@ function AddServer({ servers, agentsOn, onClose }: { servers: ServerInfo[]; agen
                   </span>
                 )}
                 {transport !== "auto" && <span className="help">{t(transport === "quic" ? "add.newAgentQuic" : "add.newAgent")}</span>}
+              </div>
+            </>
+          )}
+          {(viaCdn || way === "proxy") && (
+            <>
+              {viaCdn && (
+                <div className="field">
+                  <label htmlFor="add-domain">{t("add.cdn.domain")}</label>
+                  {kindDomains.length ? (
+                    <select className="text mono" id="add-domain" dir="ltr" value={pickedDomain?.id ?? ""} onChange={(e) => setDomainId(e.target.value)}>
+                      {kindDomains.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name} · {(d.clean_ip || d.name) + ":" + d.port}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <span className="err">{t("add.cdn.none", { kind: t(`route.${way}`) })}</span>
+                  )}
+                  <span className="help">{t("add.cdn.help")}</span>
+                </div>
+              )}
+              {way === "proxy" && (
+                <div className="field">
+                  <label htmlFor="add-proxy">{t("route.proxy")}</label>
+                  <input className="text mono" id="add-proxy" dir="ltr" placeholder="socks5://127.0.0.1:10808" value={joinProxy} onChange={(e) => setJoinProxy(e.target.value)} />
+                  <span className="help">{t("route.proxyHelp")}</span>
+                  {!!joinProxy.trim() && !proxyOk(joinProxy) && <span className="err">{t("route.proxyBad")}</span>}
+                </div>
+              )}
+              <div className="field">
+                <label htmlFor="add-host2">{t("add.cdn.fallback")}</label>
+                <input className="text mono" id="add-host2" dir="ltr" value={host} onChange={(e) => setHost(e.target.value)} />
+                <span className="help">{t("add.cdn.fallbackHelp")}</span>
+                <span className="err">{error}</span>
               </div>
             </>
           )}
@@ -843,6 +914,8 @@ export function ServersPage({ servers, loaded, agentsOn, onChanged }: { servers:
   const [removing, setRemoving] = useState<ServerInfo | null>(null);
   const [fixing, setFixing] = useState<string | null>(null);
   const [auto, setAuto] = useState<string | null>(null);
+  const [boosting, setBoosting] = useState<ServerInfo | null>(null);
+  const [routing, setRouting] = useState<ServerInfo | null>(null);
   const [usageOf, setUsageOf] = useState<ServerInfo | null>(null);
   // The order being arranged, while the page is in its Arrange mode.
   const [order, setOrder] = useState<string[] | null>(null);
@@ -1025,6 +1098,8 @@ export function ServersPage({ servers, loaded, agentsOn, onChanged }: { servers:
                             items={[
                               { label: t("us.open"), icon: "gauge", run: () => setUsageOf(s) },
                               { label: t("srv.auto"), icon: "clock", run: () => setAuto(s.id) },
+                              { label: t("srv.boost"), icon: "bolt", run: () => setBoosting(s) },
+                              ...(!s.local ? [{ label: t("route.button"), icon: "link", run: () => setRouting(s) }] : []),
                               ...(!s.local && s.online ? [{ label: t("srv.edit"), icon: "edit", run: () => setFixing(s.id) }] : []),
                               ...(!s.local ? [{ label: t("srv.remove"), icon: "trash", danger: true, run: () => setRemoving(s) }] : []),
                             ]}
@@ -1152,6 +1227,17 @@ export function ServersPage({ servers, loaded, agentsOn, onChanged }: { servers:
                     <Icon name="clock" size={16} />
                     {t("srv.auto")}
                   </button>
+                  <button className="btn btn-quiet btn-sm" type="button" onClick={() => setBoosting(s)}>
+                    <Icon name="bolt" size={16} />
+                    {t("srv.boost")}
+                  </button>
+                  {!s.local && (
+                    <button className="btn btn-quiet btn-sm" type="button" onClick={() => setRouting(s)} title={s.health?.via ? t("route.via", { via: viaLabel(t, s.health.via) }) : undefined}>
+                      <Icon name="link" size={16} />
+                      {t("route.button")}
+                      {s.health?.via && !s.health.via.startsWith("direct") && <span className="badge">{viaLabel(t, s.health.via).split(" ")[0]}</span>}
+                    </button>
+                  )}
                   {!s.local && s.online && (
                     <button className="btn btn-quiet btn-sm" type="button" onClick={() => setFixing(s.id)}>
                       <Icon name="edit" size={16} />
@@ -1184,6 +1270,8 @@ export function ServersPage({ servers, loaded, agentsOn, onChanged }: { servers:
         <ServerFixDialog server={servers.find((s) => s.id === fixing)!} servers={servers} agentsOn={agentsOn} onChanged={onChanged} onClose={() => setFixing(null)} />
       )}
       {usageOf && <ServerUsageDialog id={usageOf.id} name={usageOf.name} onClose={() => setUsageOf(null)} />}
+      {boosting && <BoostDialog server={boosting.id} name={boosting.name} offline={!boosting.online} onClose={() => setBoosting(null)} />}
+      {routing && <RoutesDialog server={servers.find((s) => s.id === routing.id) ?? routing} onClose={() => setRouting(null)} />}
       {auto && servers.find((s) => s.id === auto) && (
         <AutoRestartDialog server={auto} name={servers.find((s) => s.id === auto)!.name} offline={!servers.find((s) => s.id === auto)!.online} onClose={() => setAuto(null)} />
       )}
@@ -1418,6 +1506,7 @@ export function SettingsPage({ hasPassword, onPasswordSet, updates }: { hasPassw
     ["sec", t("set.sec"), "shield"],
     ["upd", t("set.updates"), "update"],
     ["tg", t("set.telegram"), "bell"],
+    ["dom", t("dom.title"), "link"],
     ["use", t("set.usage"), "gauge"],
     ["bak", t("set.backup"), "download"],
     ["look", t("set.look"), "palette"],
@@ -1474,6 +1563,9 @@ export function SettingsPage({ hasPassword, onPasswordSet, updates }: { hasPassw
         </div>
         <div id="set-tg" className="set-section">
           <TelegramSection />
+        </div>
+        <div id="set-dom" className="set-section">
+          <DomainsCard />
         </div>
         <Card title={t("set.usage")} id="set-use" className="set-section">
           <UsageSettingsRows row={row} />

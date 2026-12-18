@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ApiError, api, isPrivatePath } from "./api";
+import { ApiError, api, isPrivatePath, kindLabel, routedKind } from "./api";
 import type { CheckReply, ForwardSpec, PairRequest, ServerInfo } from "./api";
 import { useApp } from "./store";
 import { Icon, Seg, useFocusTrap } from "./ui";
@@ -99,8 +99,15 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
   // only and never over a private network: every IPv4 address.
   const [netId, setNetId] = useState("");
   const paqet = transport === "paqet";
+  // gre: the kernel forwards the ports over a GRE, IPIP or FOU link of a private network (direct only).
+  const gre = transport === "gre";
   const listenHost = !paqet && isV6(dialHost) ? "[::]" : "0.0.0.0";
   const { networks, links } = useNetworks();
+  const greNets = networks.filter((n) => routedKind(n.kind ?? "gre"));
+  // The network a gre tunnel takes when none is picked, as the panel picks it: one that already links the two servers,
+  // else the first GRE one, else the first IPIP or FOU one.
+  const greDefault =
+    greNets.find((n) => !!linkBetween(links, n.id, entry, exit)) ?? greNets.find((n) => (n.kind ?? "gre") === "gre") ?? greNets[0];
   const [wsPath, setWsPath] = useState("/");
   const [wsHost, setWsHost] = useState("");
   const [sni, setSni] = useState("");
@@ -168,7 +175,11 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
   };
   const acceptor = mode === "reverse" ? entry : exit;
   const dialer = mode === "reverse" ? exit : entry;
-  const parsed = useMemo(() => parsePorts(ports, protocol, target.trim() || "127.0.0.1"), [ports, protocol, target]);
+  // A gre tunnel's kernel delivers to the exit server's address on the link, whatever the target host: only the port counts.
+  const parsed = useMemo(() => parsePorts(ports, protocol, gre ? "127.0.0.1" : target.trim() || "127.0.0.1"), [ports, protocol, target, gre]);
+  // gre: the link between the two servers in the network it will use (the one picked, else the first GRE one), and the exit's address on it.
+  const greTunnelLink = gre ? linkBetween(links, netId || greDefault?.id || "", entry, exit) : undefined;
+  const greExitAddr = greTunnelLink ? (greTunnelLink.a === exit ? greTunnelLink.addr_a : greTunnelLink.addr_b) : "";
   const greLink = netId ? linkBetween(links, netId, entry, exit) : undefined;
   // The tunnel listens on the private address of the server that accepts it, in either mode.
   const greAddr = greLink ? (greLink.a === acceptor ? greLink.addr_a : greLink.addr_b) : "";
@@ -227,7 +238,7 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
     quic_obfs: obfsOf(obfs, transport),
     max_conns_per_ip: perIpOf(perIp).value,
     udp_max_flows: protocol.includes("udp") ? udpFlowsOf(udpFlows).value : undefined,
-    proxy_protocol: proxyOf(proxy, protocol),
+    proxy_protocol: gre ? undefined : proxyOf(proxy, protocol),
     tls_cert: transport === "wss" && tls.mode !== "self" && tls.cert ? tls.cert : undefined,
     tls_key: transport === "wss" && tls.mode !== "self" && tls.key ? tls.key : undefined,
     tls_host: transport === "wss" && tls.mode !== "self" && tls.cert && tls.host ? tls.host.toLowerCase() : undefined,
@@ -242,7 +253,7 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
       if (!NAME.test(name)) return t("wz.nameBad");
       if (takenNames.has(name)) return t("wz.nameTaken");
     }
-    if (s === 2) {
+    if (s === 2 && !gre) {
       if (!/^\d{1,5}$/.test(listenPort) || +listenPort < 1 || +listenPort > 65535) return t("wz.port", { server: serverName(acceptor) });
       if (!dialHost.trim() && !netId) return t("wz.dial", { server: serverName(acceptor), other: serverName(dialer) });
       if (paqet && isV6(dialHost)) return t("paqet.ip");
@@ -445,10 +456,33 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                   />
                 </div>
                 <div className="wz-fields">
-                  <Choice label={t("wz.modeLabel")} value={mode} options={[["reverse", t("wz.mode.reverse")], ["direct", t("wz.mode.direct")]]} onChange={setMode} hint={t(`wz.mode.${mode}.d`)} />
-                  <Choice label={t("wz.transport")} mono value={transport} options={TRANSPORTS.map((x) => [x, x])} onChange={setTransport} hint={t(`wz.tr.${transport}`)} />
-                  <Choice label={t("wz.profile")} value={profile} options={PROFILES.map((p) => [p, t(`wz.pf.${p}`)])} onChange={setProfile} hint={t(`wz.pf.${profile}.d`)} />
+                  <Choice
+                    label={t("wz.modeLabel")}
+                    value={mode}
+                    options={gre ? [["direct", t("wz.mode.direct")]] : [["reverse", t("wz.mode.reverse")], ["direct", t("wz.mode.direct")]]}
+                    onChange={setMode}
+                    hint={gre ? t("gre.directOnly") : t(`wz.mode.${mode}.d`)}
+                  />
+                  <Choice
+                    label={t("wz.transport")}
+                    mono
+                    value={transport}
+                    options={TRANSPORTS.map((x) => [x, x])}
+                    onChange={(x) => {
+                      setTransport(x);
+                      if (x === "gre") setMode("direct");
+                    }}
+                    hint={t(`wz.tr.${transport}`)}
+                  />
+                  {!gre && <Choice label={t("wz.profile")} value={profile} options={PROFILES.map((p) => [p, t(`wz.pf.${p}`)])} onChange={setProfile} hint={t(`wz.pf.${profile}.d`)} />}
                 </div>
+                {gre && (
+                  <div className="banner warn">
+                    <Icon name="info" size={18} />
+                    <span>{t("gre.honest")}</span>
+                  </div>
+                )}
+                {!gre && (
                 <More title={t("more.title")} note={kindNote} show={step === 1 && !!error}>
                   <EncryptionChoice value={enc} onChange={setEnc} transport={transport} ack={encAck} onAck={setEncAck} />
                   {transport === "quic" && <QuicObfs value={obfs} onChange={setObfs} />}
@@ -464,12 +498,31 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                     </More>
                   )}
                 </More>
+                )}
               </>
             )}
 
             {step === 2 && (
               <>
                 <h3 className="wz-q">{t("wz.q3")}</h3>
+                {gre && (
+                  <div className="field wz-narrow">
+                    <label htmlFor="wz-grenet">{t("gre.network")}</label>
+                    <select className="text" id="wz-grenet" value={netId} onChange={(e) => setNetId(e.target.value)}>
+                      <option value="">{greDefault ? t("gre.firstNetwork", { name: `${greDefault.name} · ${kindLabel(greDefault.kind)}` }) : t("gre.newNetwork")}</option>
+                      {greNets.map((n) => (
+                        <option key={n.id} value={n.id}>
+                          {n.name} · {kindLabel(n.kind)} · {n.cidr}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="help">
+                      {linkBetween(links, netId || greDefault?.id || "", entry, exit) ? t("gre.linkThere") : t("gre.linkMade", { entry: serverName(entry), exit: serverName(exit) })}
+                    </span>
+                  </div>
+                )}
+                {!gre && (
+                <>
                 <p className="wz-lead">{t("wz.lead3", { acceptor: serverName(acceptor), dialer: serverName(dialer) })}</p>
                 <GreChoice value={netId} onChange={setNetId} networks={networks} links={links} entry={entry} exit={exit} acceptor={acceptor} port={listenPort} serverName={serverName} blocked={paqet ? t("paqet.noNetwork") : undefined} />
                 <div className="grid-2 wz-grid">
@@ -581,6 +634,8 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                     </div>
                   </More>
                 )}
+                </>
+                )}
               </>
             )}
 
@@ -610,9 +665,20 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                   </div>
                   <div className="field">
                     <label htmlFor="wz-target">{t("wz.targetHost")}</label>
-                    <input className="text mono" id="wz-target" dir="ltr" value={target} onChange={(e) => setTarget(e.target.value.trim())} />
+                    {gre ? (
+                      <>
+                        <input className="text mono" id="wz-target" dir="ltr" readOnly value={greExitAddr || t("gre.targetAuto")} aria-describedby="wz-target-gre" />
+                        <span className="help" id="wz-target-gre">
+                          {t("gre.targetHelp", { exit: serverName(exit) })}
+                        </span>
+                      </>
+                    ) : (
+                      <input className="text mono" id="wz-target" dir="ltr" value={target} onChange={(e) => setTarget(e.target.value.trim())} />
+                    )}
                   </div>
                 </div>
+                {gre && <p className="help wz-narrow">{t("gre.listenAll", { exit: serverName(exit) })}</p>}
+                {!gre && (
                 <More title={t("more.title")} note={portsNote} show={step === 3 && !!error && parsed.bad === undefined}>
                   <div className="more-fields wz-narrow">
                     <PerIpLimit id="wz-perip" value={perIp} onChange={setPerIp} />
@@ -620,6 +686,7 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                     <ProxyProtocol value={proxy} onChange={setProxy} protocol={protocol} />
                   </div>
                 </More>
+                )}
               </>
             )}
 
@@ -640,12 +707,24 @@ export function Wizard({ servers, onClose }: { servers: ServerInfo[]; onClose: (
                           <dl className="kv">
                             <dt>{t("wz.transport")}</dt>
                             <dd>
-                              <span className="mono">{transportLabel(joinTransport(transport, muxOn).core)}</span> · {t(`wz.mode.${mode}`)} · {t(`wz.pf.${profile}`)}
+                              <span className="mono">{transportLabel(joinTransport(transport, muxOn).core)}</span> · {t(`wz.mode.${mode}`)}
+                              {!gre && ` · ${t(`wz.pf.${profile}`)}`}
                             </dd>
-                            <dt>{t(accepts ? "td.listen" : "wz.review.dials")}</dt>
-                            <dd className="mono" dir="ltr">
-                              {netId ? (greAddr ? `${greAddr}:${listenPort}` : "GRE") : accepts ? `${listenHost}:${listenPort}` : `${dialHost}:${listenPort}`}
-                            </dd>
+                            {gre ? (
+                              <>
+                                <dt>{t(side === "exit" ? "gre.review.exit" : "gre.review.entry")}</dt>
+                                <dd className="mono" dir="ltr">
+                                  {greExitAddr ? `${side === "exit" ? "" : "→ "}${greExitAddr}` : t("gre.review.made")}
+                                </dd>
+                              </>
+                            ) : (
+                              <>
+                                <dt>{t(accepts ? "td.listen" : "wz.review.dials")}</dt>
+                                <dd className="mono" dir="ltr">
+                                  {netId ? (greAddr ? `${greAddr}:${listenPort}` : "GRE") : accepts ? `${listenHost}:${listenPort}` : `${dialHost}:${listenPort}`}
+                                </dd>
+                              </>
+                            )}
                             {side === "entry" && (
                               <>
                                 <dt>{t("tun.forwards")}</dt>

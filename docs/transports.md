@@ -22,6 +22,7 @@ flowchart TD
 | `quic` | QUIC over UDP: streams and datagrams, TLS 1.3 | UDP flows without head-of-line blocking; paths where UDP works well |
 | `kcp` | KCP over UDP, every packet encrypted, optional FEC | lossy links where TCP collapses; games |
 | [`paqet`](paqet.md) | the same encrypted KCP, in raw TCP segments with no handshake (IPv4, Linux) | UDP is blocked or throttled but TCP gets through |
+| [`gre`](#gre) | the kernel's own GRE: the entry server forwards its ports over a private GRE link (direct, Linux, **not encrypted**) | GRE (IP protocol 47) passes between the two servers, or IPIP, or UDP for FOU; the least CPU |
 
 Everything except `quic` runs the same layers on top: the handshake (mutual
 authentication with the token, X25519 for forward secrecy), AEAD records, and mux.
@@ -128,6 +129,45 @@ UDP but let TCP through.
   server that drops such segments stops it (`handshake timed out`).
 
 The whole guide, with examples and troubleshooting: [Paqet over raw TCP](paqet.md).
+
+## `gre`
+
+`gre` is not a Kariz connection at all: it is a classic kernel GRE tunnel, like the ones most
+tunnel scripts make, for two servers between which GRE (IP protocol 47) gets through. The
+two servers share a GRE link of a [private network](networks.md) (the panel finds it, or makes
+it and tests it first), and the **entry server's kernel forwards each port** to the exit
+server's address on the link. No program carries the traffic, so it costs almost no CPU.
+The link may also be an **IPIP** one (20 bytes per packet instead of 28) or a **FOU** one (IPIP
+inside UDP, for a path that drops protocols 47 and 4 but carries UDP): the wizard lists the GRE, IPIP
+and FOU networks, and without a choice takes one that already links the two servers, else the
+first GRE one. See [GRE, IPIP, FOU or VXLAN](networks.md#gre-ipip-fou-or-vxlan).
+
+- **Direct mode only.** A GRE link has no side that dials: the entry server forwards its ports,
+  and both servers ping each other across the link, which is what *connected* means for it.
+- **Not encrypted, and easy to block.** What crosses it is in the clear unless it is encrypted
+  itself (VLESS with TLS or Reality, WireGuard...), and one firewall rule blocks protocol 47.
+  Use the other transports to get through filtering; use `gre` where it passes and speed and
+  low CPU matter.
+- **Kariz changes the firewall for it** (and only for it): on the entry server, `nat
+  PREROUTING` DNAT from each port to `EXIT:PORT`, `nat POSTROUTING` SNAT to the entry server's
+  address on the link, `filter FORWARD` rules that let the packets through and count them (the
+  tunnel's traffic and quota), TCP MSS clamping in `mangle FORWARD`, and `filter INPUT` for the
+  link on both servers. Every rule carries the comment `kariz-gre:NAME`; they are removed when
+  the tunnel stops or is deleted, and put back by themselves if a firewall reload takes them
+  away. It also turns on `net.ipv4.ip_forward` on the entry server (and leaves it on).
+- **The service on the exit server must listen on every address** (`0.0.0.0`) or on its
+  address on the link: the packets reach it there, not at 127.0.0.1. The target in the wizard
+  stays `127.0.0.1:PORT`; only its port is used.
+- **IPv4 users only** (the kernel's IPv4 NAT), TCP and UDP. No PROXY headers, no packet
+  duplication, no mux or cipher settings: the kernel forwards packets as they are.
+- Linux, root (the tunnel service is), and `iptables` with the `nat` table on both servers.
+
+In a config file: `transport = "gre"`, `mode = "direct"`; on the entry side `tunnel.remote` is the
+exit side's address on the link (`10.77.0.2:3080`; the port is not used), on the exit side
+`tunnel.listen` is its own (`10.77.0.2:3080`).
+
+Ported in part from C-Tunnel's kernel tunnels (`scripts/ctunnel-kernel.sh`), with liveness as
+in BackPack's kernel GRE.
 
 ## `wss` with a real certificate
 

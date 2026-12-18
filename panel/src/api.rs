@@ -86,6 +86,12 @@ pub fn routes() -> Router<AppState> {
         .route("/api/networks/links/mtu", post(link_mtu))
         .route("/api/networks/links/family", post(link_family))
         .route("/api/servers/address", post(server_address))
+        .route("/api/servers/boost", get(boost_get).post(boost_set))
+        .route("/api/domains", get(domains_list).post(domain_add))
+        .route("/api/domains/delete", post(domain_delete))
+        .route("/api/domains/cert", post(domain_cert))
+        .route("/api/servers/routes", get(routes_get).post(routes_set))
+        .route("/api/servers/routes/check", post(routes_check))
         .route("/api/update", get(update_status))
         .route("/api/update/check", post(update_check))
         .route("/api/update/settings", post(update_settings))
@@ -484,6 +490,71 @@ struct JoinBody {
     /// its agent alone. None, or the panel's agents port: that port.
     #[serde(default)]
     port: Option<u16>,
+    /// The way the agent tries first: `direct` (none), `cloudflare` or `arvan` (with
+    /// `domain`, the id of one of the panel's domains) or `proxy` (with `proxy`). The
+    /// others follow as fallbacks (see `routes::Routes::default_list`).
+    #[serde(default)]
+    route: Option<String>,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
+    proxy: Option<String>,
+}
+
+/// The first route a join asks for, and the list it makes; none when it is the panel's
+/// address and the panel has no domain (an agent as before routes).
+fn join_routes(
+    state: &AppState,
+    body: &JoinBody,
+) -> Result<Option<Vec<crate::routes::RouteSpec>>, Response> {
+    use crate::routes::RouteSpec;
+    use crate::wire::RouteKind;
+    let bad = || error(StatusCode::BAD_REQUEST, "bad_route");
+    let first = match body.route.as_deref().map(str::trim) {
+        None | Some("") | Some("direct") => RouteSpec::direct(),
+        Some(k @ ("cloudflare" | "arvan")) => {
+            let kind = if k == "cloudflare" {
+                RouteKind::Cloudflare
+            } else {
+                RouteKind::Arvan
+            };
+            let Some(id) = body.domain.as_deref() else {
+                return Err(bad());
+            };
+            match state.hub.routes.domain(id) {
+                Ok(d) if d.kind == kind => RouteSpec {
+                    kind,
+                    on: true,
+                    domain: Some(d.id),
+                    proxy: None,
+                },
+                _ => return Err(bad()),
+            }
+        }
+        Some("proxy") => {
+            let Some(p) = body
+                .proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| kariz::transport::socks::Socks5::parse(p).is_some())
+            else {
+                return Err(error(StatusCode::BAD_REQUEST, "bad_proxy"));
+            };
+            RouteSpec {
+                kind: RouteKind::Proxy,
+                on: true,
+                domain: None,
+                proxy: Some(p.to_owned()),
+            }
+        }
+        Some(_) => return Err(bad()),
+    };
+    let list = state
+        .hub
+        .routes
+        .default_list(Some(first), None)
+        .map_err(internal)?;
+    Ok((list.len() > 1 || list[0].kind != RouteKind::Direct).then_some(list))
 }
 
 /// An error from giving a server an agents port of its own, as the page explains it.
@@ -698,6 +769,10 @@ async fn join_code(
     } else {
         host.to_owned()
     };
+    let routes = match join_routes(&state, &body) {
+        Ok(r) => r,
+        Err(response) => return response,
+    };
     // A port of its own: the server is listed now (waiting for its agent), the panel
     // listens on that port for it, and the code makes the agent that server.
     if let Some(own) = body.port.filter(|p| *p != port) {
@@ -708,6 +783,12 @@ async fn join_code(
         if let Err(e) = state.hub.set_agent_port(&id, Some(own)).await {
             let _ = state.hub.remove(&id);
             return port_failed(&e);
+        }
+        if let Some(list) = &routes {
+            if let Err(e) = state.hub.routes.set_list(&id, list) {
+                let _ = state.hub.remove(&id);
+                return internal(e);
+            }
         }
         return match state
             .hub
@@ -733,10 +814,12 @@ async fn join_code(
             }
         };
     }
-    match state
-        .hub
-        .create_join_via(name, &format!("{host}:{port}"), transport)
-    {
+    match state.hub.create_join_routed(
+        name,
+        &format!("{host}:{port}"),
+        transport,
+        routes.as_deref(),
+    ) {
         Ok(code) => {
             audit(
                 &state,
@@ -1296,10 +1379,10 @@ fn pair_error(e: anyhow::Error) -> Response {
     let code = format!("{e:#}");
     match code.as_str() {
         "bad_name" | "same_server" | "bad_mode" | "bad_action" | "bad_encryption"
-        | "encryption_quic" | "bad_tls_host" | "bad_proxy_protocol" | "bad_udp_flows" => {
-            error(StatusCode::BAD_REQUEST, &code)
-        }
-        "busy" => error(StatusCode::CONFLICT, "busy"),
+        | "encryption_quic" | "bad_tls_host" | "bad_proxy_protocol" | "bad_udp_flows"
+        | "gre_direct" | "gre_proxy" | "gre_network_kind" => error(StatusCode::BAD_REQUEST, &code),
+        "no_such_network" => error(StatusCode::NOT_FOUND, &code),
+        "busy" | "pool_full" => error(StatusCode::CONFLICT, &code),
         // `old_agent:`, and the ones that name what needs the newer version
         // (`old_agent_enc:`, `old_agent_limits:`, ...): the page says which server to update.
         _ if code.starts_with("old_agent") => error(StatusCode::CONFLICT, &code),
@@ -1549,6 +1632,351 @@ async fn bench_last(
 #[derive(Deserialize)]
 struct ServerQuery {
     server: String,
+}
+
+/// An error about domains or routes, as the page explains it.
+fn route_error(e: anyhow::Error) -> Response {
+    let text = format!("{e:#}");
+    match text.split(':').next().unwrap_or_default() {
+        "bad_domain" | "bad_kind" | "bad_ip" | "bad_port" | "bad_route" | "no_route"
+        | "bad_proxy" => error(StatusCode::BAD_REQUEST, &text),
+        "domain_taken" | "old_agent_routes" | "offline" => error(StatusCode::CONFLICT, &text),
+        "no_such_domain" => error(StatusCode::NOT_FOUND, &text),
+        _ => internal(e),
+    }
+}
+
+/// The panel's domains on CDNs, and the port agents behind them come in on.
+async fn domains_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(r) = authenticate(&state, &headers, false) {
+        return r;
+    }
+    match state.hub.routes.domains() {
+        Ok(domains) => reply(
+            StatusCode::OK,
+            json!({
+                "domains": domains,
+                "cdn_port": crate::routes::CDN_PORT,
+                "cloudflare_ports": crate::routes::CLOUDFLARE_PORTS,
+                "agents_on": state.agent_port.is_some(),
+            }),
+        ),
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct DomainBody {
+    name: String,
+    kind: String,
+    #[serde(default)]
+    clean_ip: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+}
+
+async fn domain_add(
+    State(state): State<AppState>,
+    peer: Peer,
+    headers: HeaderMap,
+    Json(body): Json<DomainBody>,
+) -> Response {
+    let me = match authenticate(&state, &headers, true) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    match state.hub.routes.add_domain(
+        &body.name,
+        &body.kind,
+        body.clean_ip.as_deref().unwrap_or(""),
+        body.port.unwrap_or(crate::routes::CDN_PORT),
+    ) {
+        Ok(d) => {
+            audit(
+                &state,
+                &format!("session {}", me.id),
+                &ip_of(&peer),
+                &format!("added the domain {} ({})", d.name, d.kind.name()),
+            );
+            let hub = state.hub.clone();
+            tokio::spawn(async move { hub.cdn_listen().await });
+            reply(StatusCode::OK, json!(d))
+        }
+        Err(e) => route_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct IdBody {
+    id: String,
+}
+
+async fn domain_delete(
+    State(state): State<AppState>,
+    peer: Peer,
+    headers: HeaderMap,
+    Json(body): Json<IdBody>,
+) -> Response {
+    let me = match authenticate(&state, &headers, true) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let name = state
+        .hub
+        .routes
+        .domain(&body.id)
+        .map(|d| d.name)
+        .unwrap_or_default();
+    match state.hub.routes.delete_domain(&body.id) {
+        Ok(changed) => {
+            audit(
+                &state,
+                &format!("session {}", me.id),
+                &ip_of(&peer),
+                &format!("deleted the domain {name}"),
+            );
+            let hub = state.hub.clone();
+            tokio::spawn(async move {
+                for server in changed {
+                    let _ = hub.push_routes(&server).await;
+                }
+                hub.cdn_listen().await;
+            });
+            reply(StatusCode::OK, json!({}))
+        }
+        Err(e) => route_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct DomainCertBody {
+    id: String,
+    #[serde(default)]
+    email: Option<String>,
+}
+
+/// A Let's Encrypt certificate for one of the panel's domains, on the panel's server (port
+/// 80 must reach it through the CDN). The listener behind the CDN picks it up by itself.
+async fn domain_cert(
+    State(state): State<AppState>,
+    peer: Peer,
+    headers: HeaderMap,
+    Json(body): Json<DomainCertBody>,
+) -> Response {
+    let me = match authenticate(&state, &headers, true) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let domain = match state.hub.routes.domain(&body.id) {
+        Ok(d) => d,
+        Err(e) => return route_error(e),
+    };
+    audit(
+        &state,
+        &format!("session {}", me.id),
+        &ip_of(&peer),
+        &format!("asked for a certificate for the domain {}", domain.name),
+    );
+    match pair::certificate(
+        &state.hub,
+        crate::hub::LOCAL,
+        &domain.name,
+        body.email.as_deref(),
+    )
+    .await
+    {
+        Ok(r) => {
+            let linked = match (r.ok, &r.cert, &r.key) {
+                (true, Some(cert), Some(key)) => state
+                    .hub
+                    .routes
+                    .link_cert(&domain.name, cert, key)
+                    .map_err(|e| format!("{e:#}")),
+                _ => Ok(()),
+            };
+            match linked {
+                Ok(()) => reply(StatusCode::OK, json!({ "ok": r.ok, "error": r.error })),
+                Err(e) => reply(StatusCode::OK, json!({ "ok": false, "error": e })),
+            }
+        }
+        Err(e) => internal(e),
+    }
+}
+
+/// A server's ways to the panel: its list, and the panel's domains to pick from.
+async fn routes_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ServerQuery>,
+) -> Response {
+    if let Err(r) = authenticate(&state, &headers, false) {
+        return r;
+    }
+    match (state.hub.routes.list(&q.server), state.hub.routes.domains()) {
+        (Ok(list), Ok(domains)) => {
+            reply(StatusCode::OK, json!({ "list": list, "domains": domains }))
+        }
+        (Err(e), _) | (_, Err(e)) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct RoutesBody {
+    server: String,
+    list: Vec<crate::routes::RouteSpec>,
+}
+
+/// Sets a server's ways to the panel and sends them to its agent (now if it is connected,
+/// else when it comes back).
+async fn routes_set(
+    State(state): State<AppState>,
+    peer: Peer,
+    headers: HeaderMap,
+    Json(body): Json<RoutesBody>,
+) -> Response {
+    let me = match authenticate(&state, &headers, true) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    if let Err(e) = state.hub.routes.set_list(&body.server, &body.list) {
+        return route_error(e);
+    }
+    let order: Vec<&str> = body
+        .list
+        .iter()
+        .filter(|r| r.on)
+        .map(|r| r.kind.name())
+        .collect();
+    audit(
+        &state,
+        &format!("session {}", me.id),
+        &ip_of(&peer),
+        &format!(
+            "set the ways to the panel of server {}: {}",
+            body.server,
+            order.join(", ")
+        ),
+    );
+    let pushed = state.hub.push_routes(&body.server).await;
+    reply(
+        StatusCode::OK,
+        json!({ "sent": pushed.is_ok(), "error": pushed.err().map(|e| format!("{e:#}")) }),
+    )
+}
+
+/// Has a server's agent try each of its ways to the panel now.
+async fn routes_check(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<crate::api::ServerBody>,
+) -> Response {
+    if let Err(r) = authenticate(&state, &headers, true) {
+        return r;
+    }
+    match state
+        .hub
+        .ask_as_within::<Vec<crate::wire::RouteCheck>>(
+            &body.server,
+            &crate::wire::Request::RoutesCheck,
+            std::time::Duration::from_secs(150),
+        )
+        .await
+    {
+        Ok(checks) => reply(StatusCode::OK, json!({ "checks": checks })),
+        Err(_) if state.hub.is_online(&body.server) => error(
+            StatusCode::CONFLICT,
+            &format!(
+                "old_agent_routes:{}:{}",
+                body.server,
+                state.hub.version_of(&body.server)
+            ),
+        ),
+        Err(_) => error(StatusCode::CONFLICT, &format!("offline:{}", body.server)),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ServerBody {
+    server: String,
+}
+
+/// Why a server's agent did not answer about its boost: `offline:ID`, or
+/// `old_agent_boost:ID:VERSION` when it is connected but does not know the request.
+fn boost_error(state: &AppState, server: &str) -> Response {
+    if state.hub.is_online(server) {
+        error(
+            StatusCode::CONFLICT,
+            &format!("old_agent_boost:{server}:{}", state.hub.version_of(server)),
+        )
+    } else {
+        error(StatusCode::CONFLICT, &format!("offline:{server}"))
+    }
+}
+
+/// How a server's network boost stands (see `crate::boost`).
+async fn boost_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ServerQuery>,
+) -> Response {
+    if let Err(r) = authenticate(&state, &headers, false) {
+        return r;
+    }
+    match state
+        .hub
+        .ask_as::<crate::boost::BoostState>(&q.server, &crate::wire::Request::Boost)
+        .await
+    {
+        Ok(boost) => reply(StatusCode::OK, json!(boost)),
+        Err(_) => boost_error(&state, &q.server),
+    }
+}
+
+#[derive(Deserialize)]
+struct BoostBody {
+    server: String,
+    on: bool,
+}
+
+/// Turns a server's network boost on or off; answers with how it stands then.
+async fn boost_set(
+    State(state): State<AppState>,
+    peer: Peer,
+    headers: HeaderMap,
+    Json(body): Json<BoostBody>,
+) -> Response {
+    let me = match authenticate(&state, &headers, true) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    match state
+        .hub
+        .ask_as::<crate::boost::BoostState>(
+            &body.server,
+            &crate::wire::Request::BoostSet { on: body.on },
+        )
+        .await
+    {
+        Ok(boost) => {
+            audit(
+                &state,
+                &format!("session {}", me.id),
+                &ip_of(&peer),
+                &format!(
+                    "turned the network boost of server {} {}{}",
+                    body.server,
+                    if body.on { "on" } else { "off" },
+                    boost
+                        .error
+                        .as_ref()
+                        .map(|e| format!(" ({e})"))
+                        .unwrap_or_default()
+                ),
+            );
+            reply(StatusCode::OK, json!(boost))
+        }
+        Err(_) => boost_error(&state, &body.server),
+    }
 }
 
 /// The listening ports of a server, for the wizard to show what is taken.
@@ -1949,11 +2377,10 @@ fn net_error(e: anyhow::Error) -> Response {
     let code = text.split(':').next().unwrap_or_default();
     match code {
         "bad_name" | "bad_cidr" | "not_private" | "too_small" | "overlaps_route"
-        | "overlaps_network" | "bad_input" | "same_server" | "bad_port" | "bad_mtu" => {
-            error(StatusCode::BAD_REQUEST, &text)
-        }
+        | "overlaps_network" | "bad_input" | "same_server" | "bad_port" | "bad_mtu"
+        | "ipv4_only" => error(StatusCode::BAD_REQUEST, &text),
         "name_taken" | "in_use" | "agent_uses" | "pool_full" | "busy" | "old_agent_mtu"
-        | "mtu_unknown" => error(StatusCode::CONFLICT, &text),
+        | "ipip_taken" | "mtu_unknown" => error(StatusCode::CONFLICT, &text),
         "no_such_network" | "no_such_link" | "no_such_server" => {
             error(StatusCode::NOT_FOUND, &text)
         }
@@ -1969,10 +2396,24 @@ async fn networks_list(State(state): State<AppState>, headers: HeaderMap) -> Res
         state.hub.networks.networks(),
         state.hub.networks.links(None),
     ) {
-        (Ok(networks), Ok(links)) => reply(
-            StatusCode::OK,
-            json!({ "networks": networks, "links": links }),
-        ),
+        (Ok(networks), Ok(links)) => {
+            // Each link with what its two ends say about each other (whether pings across
+            // it are answered): `alive_a` from server `a`, `alive_b` from `b`.
+            let links: Vec<Value> = links
+                .into_iter()
+                .map(|l| {
+                    let [a, b] = state.hub.link_alive(&l);
+                    let mut v = json!(l);
+                    v["alive_a"] = json!(a);
+                    v["alive_b"] = json!(b);
+                    v
+                })
+                .collect();
+            reply(
+                StatusCode::OK,
+                json!({ "networks": networks, "links": links }),
+            )
+        }
         (Err(e), _) | (_, Err(e)) => internal(e),
     }
 }
@@ -1981,10 +2422,10 @@ async fn networks_list(State(state): State<AppState>, headers: HeaderMap) -> Res
 struct NetworkBody {
     name: String,
     cidr: String,
-    /// `gre` (left out) or `vxlan`.
+    /// `gre` (left out), `ipip`, `fou` or `vxlan`.
     #[serde(default)]
     kind: Option<String>,
-    /// VXLAN's UDP port; left out or 0: 4789.
+    /// VXLAN's or FOU's UDP port; left out or 0: 4789 for VXLAN, 5555 for FOU.
     #[serde(default)]
     port: Option<u16>,
     /// Its links run between the servers' IPv6 addresses.
@@ -2027,6 +2468,8 @@ async fn network_create(
             let how = match n.kind {
                 LinkKind::Gre => "GRE".to_owned(),
                 LinkKind::Vxlan => format!("VXLAN, UDP {}", n.port),
+                LinkKind::Ipip => "IPIP".to_owned(),
+                LinkKind::Fou => format!("FOU, UDP {}", n.port),
             };
             audit(
                 &state,

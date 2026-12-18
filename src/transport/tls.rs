@@ -157,8 +157,15 @@ impl ServerCertVerifier for Pinned {
 /// Listening side: loads `cert` and `key` (failing now if they are unusable) and
 /// returns an acceptor that picks up changes to them.
 pub fn acceptor(cert: &Path, key: &Path) -> io::Result<TlsAcceptor> {
+    acceptor_named(cert, key, None)
+}
+
+/// Like [`acceptor`], with certificates by server name in `dir` (see
+/// `TlsConfig::cert_dir`), each reloaded when its files change too.
+pub fn acceptor_named(cert: &Path, key: &Path, dir: Option<&Path>) -> io::Result<TlsAcceptor> {
     let provider = provider();
-    let resolver = ReloadingCert::new(cert, key, provider.clone())?;
+    let mut resolver = ReloadingCert::new(cert, key, provider.clone())?;
+    resolver.dir = dir.map(Path::to_path_buf);
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?
@@ -176,6 +183,22 @@ struct ReloadingCert {
     key: PathBuf,
     provider: Arc<CryptoProvider>,
     current: Mutex<Loaded>,
+    /// Certificates by server name: `<dir>/<name>/fullchain.pem` and `privkey.pem`.
+    dir: Option<PathBuf>,
+    /// The ones loaded from `dir`, by name.
+    named: Mutex<std::collections::HashMap<String, Loaded>>,
+}
+
+/// Whether `name` (a server name a client sent) can be a directory under `dir`: a DNS
+/// name, never a path.
+fn plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
 struct Loaded {
@@ -195,7 +218,50 @@ impl ReloadingCert {
             key: key.to_owned(),
             provider,
             current: Mutex::new(Loaded { key: loaded, stamp }),
+            dir: None,
+            named: Mutex::default(),
         })
+    }
+
+    /// The certificate in `dir` for `name`, loaded again when its files change; none when
+    /// there is none (or it is not usable: then the default one is served).
+    fn by_name(&self, name: &str) -> Option<Arc<CertifiedKey>> {
+        let dir = self.dir.as_ref()?;
+        let name = name.to_ascii_lowercase();
+        if !plain_name(&name) {
+            return None;
+        }
+        let (cert, key) = (
+            dir.join(&name).join("fullchain.pem"),
+            dir.join(&name).join("privkey.pem"),
+        );
+        let stamp = stamp(&cert, &key);
+        if stamp.0.is_none() || stamp.1.is_none() {
+            return None;
+        }
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(loaded) = named.get(&name) {
+            if loaded.stamp == stamp {
+                return Some(loaded.key.clone());
+            }
+        }
+        match load(&cert, &key, &self.provider) {
+            Ok(k) => {
+                info!(name = %name, "TLS certificate for the name loaded");
+                named.insert(
+                    name,
+                    Loaded {
+                        key: k.clone(),
+                        stamp,
+                    },
+                );
+                Some(k)
+            }
+            Err(e) => {
+                warn!(name = %name, error = %e, "TLS certificate for the name not usable");
+                None
+            }
+        }
     }
 }
 
@@ -229,7 +295,10 @@ fn load(cert: &Path, key: &Path, provider: &CryptoProvider) -> io::Result<Arc<Ce
 }
 
 impl ResolvesServerCert for ReloadingCert {
-    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        if let Some(k) = hello.server_name().and_then(|n| self.by_name(n)) {
+            return Some(k);
+        }
         let stamp = stamp(&self.cert, &self.key);
         let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
         if stamp != current.stamp {
@@ -395,6 +464,39 @@ mod tests {
         assert_eq!(sni, None);
 
         assert!(Client::new(Some(&tls), "bad name!").is_err());
+    }
+
+    /// A name with a certificate in the directory gets it; another name, or none, gets
+    /// the default one; a name that would be a path is not looked up.
+    #[tokio::test]
+    async fn a_certificate_is_picked_by_the_name_asked_for() {
+        let dir = temp_dir();
+        let default = test_cert("panel.example");
+        let named = test_cert("cdn.example");
+        let (cert, key) = install(&dir, &default, 0);
+        let live = dir.join("live");
+        std::fs::create_dir_all(live.join("cdn.example")).unwrap();
+        std::fs::write(live.join("cdn.example/fullchain.pem"), &named.cert_pem).unwrap();
+        std::fs::write(live.join("cdn.example/privkey.pem"), &named.key_pem).unwrap();
+        let acceptor = acceptor_named(&cert, &key, Some(&live)).unwrap();
+        let with = |pin: &str, sni: &str| {
+            client(&format!("pin_sha256 = \"{pin}\"\nsni = \"{sni}\"")).unwrap()
+        };
+        assert!(handshake(&acceptor, &with(&named.pin, "cdn.example"))
+            .await
+            .is_ok());
+        assert!(handshake(&acceptor, &with(&named.pin, "CDN.example"))
+            .await
+            .is_ok());
+        assert!(handshake(&acceptor, &with(&default.pin, "other.example"))
+            .await
+            .is_ok());
+        assert!(handshake(&acceptor, &with(&named.pin, "other.example"))
+            .await
+            .is_err());
+        assert!(!plain_name("../etc"));
+        assert!(!plain_name("a/b"));
+        assert!(plain_name("kariz2.vidora4k.ir"));
     }
 
     #[tokio::test]

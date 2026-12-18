@@ -203,7 +203,8 @@ impl Networks {
     }
 
     /// Makes a network whose links are `kind`; a VXLAN one runs over UDP `port` (0: the
-    /// usual 4789). Errors as [`Self::create_network`], and `bad_port`.
+    /// usual 4789), a FOU one too (0: 5555). Errors as [`Self::create_network`], `bad_port`,
+    /// and `ipv4_only` (IPIP and FOU links over IPv6).
     pub fn create_network_of(
         &self,
         name: &str,
@@ -234,7 +235,14 @@ impl Networks {
             LinkKind::Gre => 0,
             LinkKind::Vxlan if port == 0 => VXLAN_PORT,
             LinkKind::Vxlan => port,
+            LinkKind::Ipip if port != 0 => bail!("bad_port"),
+            LinkKind::Ipip => 0,
+            LinkKind::Fou if port == 0 => crate::net::FOU_PORT,
+            LinkKind::Fou => port,
         };
+        if ipv6 && !kind.ipv6_ok() {
+            bail!("ipv4_only");
+        }
         let pool = Cidr::parse(cidr)?;
         check_pool(pool)?;
         for (server, list) in routes {
@@ -366,6 +374,9 @@ impl Networks {
             .map_err(|_| anyhow!("no_such_network"))?;
         let ipv6 = ipv6.unwrap_or(net_v6);
         let kind = kind_of(&kind);
+        if ipv6 && !kind.ipv6_ok() {
+            bail!("ipv4_only");
+        }
         let pool = Cidr::parse(&cidr)?;
         let mut used: HashSet<u32> = {
             let mut stmt = tx.prepare("SELECT subnet FROM net_links WHERE network = ?1")?;
@@ -410,12 +421,30 @@ impl Networks {
                 })
                 .ok_or_else(|| anyhow!("pool_full"))?;
             used.insert(subnet);
-            // GRE: the smallest key this pair has not used yet. VXLAN: the smallest VNI that
-            // no link of either server has (the kernel takes a VNI once per UDP port on a
-            // server, whoever the peer is); it is also new for the pair, as the schema wants.
+            // IPIP has no key, and FOU is IPIP too: the kernel takes one IPIP tunnel between
+            // two addresses, so a pair has one IPIP or FOU link at most, whichever network it
+            // is in.
+            if matches!(kind, LinkKind::Ipip | LinkKind::Fou) {
+                let taken: bool = tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM net_links l JOIN networks n ON n.id = l.network
+                     WHERE l.a = ?1 AND l.b = ?2 AND n.kind IN ('ipip', 'fou'))",
+                    params![a, b],
+                    |r| r.get(0),
+                )?;
+                if taken {
+                    bail!("ipip_taken");
+                }
+            }
+            // GRE, and IPIP and FOU (which have no key, but the schema wants one): the
+            // smallest key this pair has not used yet.
+            // VXLAN: the smallest VNI that no link of either server has (the kernel takes a
+            // VNI once per UDP port on a server, whoever the peer is); it is also new for the
+            // pair, as the schema wants.
             let taken: HashSet<u32> = {
                 let sql = match kind {
-                    LinkKind::Gre => "SELECT gre_key FROM net_links WHERE a = ?1 AND b = ?2",
+                    LinkKind::Gre | LinkKind::Fou | LinkKind::Ipip => {
+                        "SELECT gre_key FROM net_links WHERE a = ?1 AND b = ?2"
+                    }
                     LinkKind::Vxlan => {
                         "SELECT gre_key FROM net_links WHERE a IN (?1, ?2) OR b IN (?1, ?2)"
                     }
@@ -749,6 +778,52 @@ mod tests {
             again[0].subnet, first[0].subnet,
             "a freed subnet is used again"
         );
+    }
+
+    #[test]
+    fn ipip_and_fou_networks_are_ipv4_and_a_pair_has_one_of_their_links() {
+        let n = nets();
+        let fou = n
+            .create_network_of("f", "10.77.0.0/16", LinkKind::Fou, 0, &[])
+            .unwrap();
+        assert_eq!((fou.kind, fou.port), (LinkKind::Fou, 5555));
+        let ipip = n
+            .create_network_of("i", "10.78.0.0/16", LinkKind::Ipip, 0, &[])
+            .unwrap();
+        assert_eq!((ipip.kind, ipip.port), (LinkKind::Ipip, 0));
+        let why = |r: Result<Network>| format!("{:#}", r.unwrap_err());
+        assert_eq!(
+            why(n.create_network_of("i2", "10.79.0.0/16", LinkKind::Ipip, 9, &[])),
+            "bad_port"
+        );
+        assert_eq!(
+            why(n.create_network_with("f6", "10.79.0.0/16", LinkKind::Fou, 0, true, &[])),
+            "ipv4_only"
+        );
+        let pair = vec![("a".to_string(), "b".to_string())];
+        let gre = n.create_network("g", "10.80.0.0/16", &[]).unwrap();
+        n.create_links(&gre.id, &pair, &Routes::new()).unwrap();
+        assert!(n
+            .create_links_as(&fou.id, &pair, &Routes::new(), Some(true))
+            .is_err());
+        // IPIP has no key, and FOU is IPIP in UDP: one of them per pair, whatever the network
+        let f = n.create_links(&fou.id, &pair, &Routes::new()).unwrap();
+        assert_eq!(f[0].kind, LinkKind::Fou);
+        let err = n.create_links(&ipip.id, &pair, &Routes::new()).unwrap_err();
+        assert_eq!(format!("{err:#}"), "ipip_taken");
+        n.delete_link(&f[0].id).unwrap();
+        let i = n.create_links(&ipip.id, &pair, &Routes::new()).unwrap();
+        assert_eq!(i[0].kind, LinkKind::Ipip);
+        let ipip2 = n
+            .create_network_of("i3", "10.81.0.0/16", LinkKind::Ipip, 0, &[])
+            .unwrap();
+        let err = n
+            .create_links(&ipip2.id, &pair, &Routes::new())
+            .unwrap_err();
+        assert_eq!(format!("{err:#}"), "ipip_taken");
+        assert!(n
+            .create_links(&ipip.id, &[("a".into(), "c".into())], &Routes::new())
+            .is_ok());
     }
 
     #[test]

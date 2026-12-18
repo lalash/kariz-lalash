@@ -107,6 +107,14 @@ pub(crate) struct Shape<'a> {
     pub any: bool,
     /// The server name a dialing `wss` end sends (none: none is sent, as for an IP address).
     pub sni: Option<&'a str>,
+    /// A dialing `wss` end: the `Host` it asks for, and its server name too, when `addr`
+    /// is a CDN's (the CDN forwards by the name; `addr` may be one of its IPs).
+    pub host: Option<&'a str>,
+    /// A dialing end over `tcpmux` or `wss`: the SOCKS5 proxy it goes through.
+    pub proxy: Option<&'a str>,
+    /// A listening `wss` end: certificates by server name, `<dir>/<name>/fullchain.pem`
+    /// and `privkey.pem` (as certbot keeps them), before its own certificate.
+    pub cert_dir: Option<&'a Path>,
 }
 
 impl Shape<'_> {
@@ -116,6 +124,9 @@ impl Shape<'_> {
             profile: None,
             any: false,
             sni: None,
+            host: None,
+            proxy: None,
+            cert_dir: None,
         }
     }
 }
@@ -159,6 +170,9 @@ token = {token:?}
 ",
         kind.name()
     );
+    if let Some(proxy) = shape.proxy.filter(|_| !listening) {
+        toml.push_str(&format!("proxy = {proxy:?}\n"));
+    }
     if kind == TransportKind::Quic {
         toml.push_str("[tunnel.quic]\nobfs = true\n");
     }
@@ -174,10 +188,13 @@ path = {:?}
         toml.push_str(&format!(
             "[tunnel.ws]
 path = {:?}
-[tunnel.tls]
 ",
             ws_path(token)
         ));
+        if let Some(host) = shape.host.filter(|_| !listening) {
+            toml.push_str(&format!("host = {host:?}\n"));
+        }
+        toml.push_str("[tunnel.tls]\n");
         if listening {
             let (cert, key) = tls.ok_or_else(|| {
                 io::Error::new(
@@ -192,6 +209,9 @@ key = {:?}
                 cert.display().to_string(),
                 key.display().to_string()
             ));
+            if let Some(dir) = shape.cert_dir {
+                toml.push_str(&format!("cert_dir = {:?}\n", dir.display().to_string()));
+            }
         } else {
             toml.push_str(
                 "insecure = true
@@ -278,6 +298,23 @@ impl Acceptor {
     /// Like [`Acceptor::bind`], over `tcpmux`, `kcp` or `quic` (always sealed).
     pub async fn bind_via(addr: &str, token: &str, kind: TransportKind) -> io::Result<Self> {
         Self::bind_with(addr, token, kind, None).await
+    }
+
+    /// Like [`Acceptor::bind_wss`], with certificates by server name in `cert_dir` (as
+    /// certbot keeps them: `<dir>/<name>/fullchain.pem`, `privkey.pem`), for the names a
+    /// CDN asks for; others get `cert`.
+    pub async fn bind_wss_named(
+        addr: &str,
+        token: &str,
+        cert: &Path,
+        key: &Path,
+        cert_dir: &Path,
+    ) -> io::Result<Self> {
+        let shape = Shape {
+            cert_dir: Some(cert_dir),
+            ..Shape::link(TransportKind::Wss)
+        };
+        Self::bind_shape(addr, token, shape, Some((cert, key))).await
     }
 
     /// Like [`Acceptor::bind`], over `wss` with this certificate (reloaded when its files
@@ -438,6 +475,38 @@ impl Dialer {
     /// `addr` is the panel's [`wss_addr`], see [`address_for`]).
     pub fn via(addr: &str, token: &str, kind: TransportKind) -> io::Result<Self> {
         Self::shaped(addr, token, Shape::link(kind))
+    }
+
+    /// Like [`Dialer::via`], over `wss` through a CDN: `addr` is the CDN's (its name, or
+    /// one of its IPs, with its port) and `host` the panel's name on it, sent as `Host`
+    /// and as the server name.
+    pub fn via_cdn(addr: &str, token: &str, host: &str) -> io::Result<Self> {
+        Self::shaped(
+            addr,
+            token,
+            Shape {
+                host: Some(host),
+                ..Shape::link(TransportKind::Wss)
+            },
+        )
+    }
+
+    /// Like [`Dialer::via`] (`tcpmux` or `wss`), through the SOCKS5 proxy `proxy`
+    /// (`socks5://[user:password@]host:port`).
+    pub fn via_proxy(
+        addr: &str,
+        token: &str,
+        kind: TransportKind,
+        proxy: &str,
+    ) -> io::Result<Self> {
+        Self::shaped(
+            addr,
+            token,
+            Shape {
+                proxy: Some(proxy),
+                ..Shape::link(kind)
+            },
+        )
     }
 
     pub(crate) fn shaped(addr: &str, token: &str, shape: Shape<'_>) -> io::Result<Self> {

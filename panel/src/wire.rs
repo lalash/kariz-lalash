@@ -18,30 +18,51 @@ pub const MAX_REPLY: usize = 4 * 1024 * 1024;
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     /// Who are you? `challenge` is random; a registered agent proves its key over it.
-    Hello { challenge: String },
+    Hello {
+        challenge: String,
+    },
     /// A new agent's identity: keep it and use it from now on.
-    Enroll { id: String, key: String },
+    Enroll {
+        id: String,
+        key: String,
+    },
     /// CPU, memory, network, uptime, load.
     Health,
     /// The tunnels on this server (the `/etc/kariz/*.toml` files) and their state.
     Tunnels,
     /// Is this tunnel spec valid here, and are its ports free?
-    TunnelCheck { spec: Spec },
+    TunnelCheck {
+        spec: Spec,
+    },
     /// Write the tunnel's config from a spec (the agent renders the file).
-    TunnelPut { spec: Spec },
+    TunnelPut {
+        spec: Spec,
+    },
     /// One tunnel's spec, without its token.
-    TunnelGet { name: String },
+    TunnelGet {
+        name: String,
+    },
     /// Stop it, remove its config.
-    TunnelDelete { name: String },
+    TunnelDelete {
+        name: String,
+    },
     /// Put back the config the last `TunnelPut` replaced (an edit that is undone). Since
     /// 2.7.0.
-    TunnelRevert { name: String },
+    TunnelRevert {
+        name: String,
+    },
     /// `start`, `stop`, `restart`, `enable` or `disable` the tunnel's service.
-    TunnelCtl { name: String, action: String },
+    TunnelCtl {
+        name: String,
+        action: String,
+    },
     /// The listening ports of this server and who owns them.
     Ports,
     /// The last lines of a tunnel's log.
-    Logs { name: String, lines: u32 },
+    Logs {
+        name: String,
+        lines: u32,
+    },
     /// Run the entry side's speed test.
     Speedtest {
         name: String,
@@ -65,24 +86,39 @@ pub enum Request {
         udp: bool,
     },
     /// Stop a started speed test now (its test streams end within half a second).
-    SpeedtestStop { id: String },
+    SpeedtestStop {
+        id: String,
+    },
     /// The progress lines of a started speed test after the first `after`, and the report
     /// once it is done.
-    SpeedtestPoll { id: String, after: u32 },
+    SpeedtestPoll {
+        id: String,
+        after: u32,
+    },
     /// Make (or make again) the GRE interface of a private network link.
-    NetUp { net: NetSpec },
+    NetUp {
+        net: NetSpec,
+    },
     /// Remove a link's interface.
-    NetDown { name: String },
+    NetDown {
+        name: String,
+    },
     /// The panel's whole list of this server's links: make the ones that are missing or
     /// changed, remove the ones that are not in it (sent when an agent connects).
-    NetSync { links: Vec<NetSpec> },
+    NetSync {
+        links: Vec<NetSpec>,
+    },
     /// Ping the far end of a link across it.
-    NetPing { name: String },
+    NetPing {
+        name: String,
+    },
     /// Whether GRE can be made here, and the state of this server's links.
     NetStatus,
     /// The path MTU to `remote` (another server's public address), measured with pings
     /// that may not be fragmented. Since 2.7.0.
-    NetPmtu { remote: String },
+    NetPmtu {
+        remote: String,
+    },
     /// Listen for one benchmark test session ([`kariz::bench`]) over `transport` with the
     /// tunnel `profile`, on `port` of every IPv4 address, or of the address `bind` (this
     /// server's IPv6 address: a listener of its own beside the IPv4 one on the same port)
@@ -123,7 +159,22 @@ pub enum Request {
         data: String,
     },
     /// Everything has been sent: check it, unpack it and swap the programs.
-    UpdateApply { version: String },
+    UpdateApply {
+        version: String,
+    },
+    /// The server's network boost (`crate::boost`): how it stands, and turning it on or
+    /// off. An agent older than the boost refuses both.
+    Boost,
+    BoostSet {
+        on: bool,
+    },
+    /// The ways to the panel, in the order the agent tries them (it keeps them and uses
+    /// them from its next connection on). An agent older than routes refuses it.
+    Routes {
+        routes: Vec<Route>,
+    },
+    /// Tries every route now and says which get through.
+    RoutesCheck,
 }
 
 /// A file of a release that is being sent to an agent.
@@ -173,6 +224,13 @@ pub enum LinkKind {
     Gre,
     /// Ethernet frames in UDP datagrams.
     Vxlan,
+    /// IPv4 in IPv4 (IP protocol 4): the smallest header there is, and no key, so one such
+    /// link between two servers at most. IPv4 only.
+    Ipip,
+    /// IPIP inside UDP (FOU, foo-over-UDP) to `port` on both servers: for a path that drops
+    /// IP protocols 47 and 4 but carries UDP. No key, like IPIP: one IPIP or FOU link
+    /// between two servers at most. IPv4 only.
+    Fou,
 }
 
 impl LinkKind {
@@ -180,10 +238,28 @@ impl LinkKind {
         *self == Self::Gre
     }
 
+    /// Whether its links carry IP packets (not Ethernet frames), so the kernel forward
+    /// transport (`gre`) can run over them.
+    pub fn routed(self) -> bool {
+        matches!(self, Self::Gre | Self::Ipip | Self::Fou)
+    }
+
+    /// Whether a link of this kind may run between the servers' IPv6 addresses.
+    pub fn ipv6_ok(self) -> bool {
+        matches!(self, Self::Gre | Self::Vxlan)
+    }
+
+    /// Whether its links take a UDP port (VXLAN's, FOU's).
+    pub fn has_port(self) -> bool {
+        matches!(self, Self::Vxlan | Self::Fou)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Gre => "gre",
             Self::Vxlan => "vxlan",
+            Self::Ipip => "ipip",
+            Self::Fou => "fou",
         }
     }
 
@@ -191,6 +267,8 @@ impl LinkKind {
         match text {
             "gre" => Some(Self::Gre),
             "vxlan" => Some(Self::Vxlan),
+            "ipip" => Some(Self::Ipip),
+            "fou" => Some(Self::Fou),
             _ => None,
         }
     }
@@ -227,6 +305,16 @@ pub struct NetStatus {
     pub vxlan6: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vxlan6_reason: Option<String>,
+    /// This server can make IPIP links, and FOU ones (GRE in UDP: the `fou` module). An
+    /// agent older than these kinds does not say (`None`), which is not the same as no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipip: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipip_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fou: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fou_reason: Option<String>,
     #[serde(default)]
     pub links: Vec<NetIface>,
 }
@@ -532,6 +620,138 @@ pub struct HelloReply {
     pub hostname: String,
     pub version: String,
     pub arch: String,
+    /// Only a check that this way to the panel works (see `RouteCheck`): the panel takes
+    /// the proof and lets the link go, leaving the agent's working link as it is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub probe: bool,
+}
+
+/// A way an agent reaches the panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RouteKind {
+    /// The panel's own address, over every link transport in turn (as before routes).
+    Direct,
+    /// `wss` through Cloudflare (a proxied domain).
+    Cloudflare,
+    /// `wss` through ArvanCloud's CDN.
+    Arvan,
+    /// `tcpmux`, then `wss`, through a SOCKS5 proxy.
+    Proxy,
+}
+
+impl RouteKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Cloudflare => "cloudflare",
+            Self::Arvan => "arvan",
+            Self::Proxy => "proxy",
+        }
+    }
+
+    pub fn is_cdn(self) -> bool {
+        matches!(self, Self::Cloudflare | Self::Arvan)
+    }
+}
+
+/// One way to the panel, as an agent keeps it: the agent tries its routes in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub kind: RouteKind,
+    /// A CDN: the panel's name on it, sent as `Host` and as the server name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// A CDN: what to dial, `host:port` (the domain or one of the CDN's IPs, and its port).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addr: Option<String>,
+    /// A proxy: `socks5://[user:password@]host:port`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+}
+
+impl Route {
+    pub fn direct() -> Self {
+        Self {
+            kind: RouteKind::Direct,
+            domain: None,
+            addr: None,
+            proxy: None,
+        }
+    }
+
+    /// What it is called in logs and on the panel: `cloudflare (cdn.example.com)`. A
+    /// proxy is named by its address, never its password.
+    pub fn label(&self) -> String {
+        match (&self.domain, &self.proxy) {
+            (Some(d), _) => format!("{} ({d})", self.kind.name()),
+            (None, Some(p)) => match kariz::transport::socks::Socks5::parse(p) {
+                Some(s) => format!("{} ({})", self.kind.name(), s.addr),
+                None => self.kind.name().to_owned(),
+            },
+            _ => self.kind.name().to_owned(),
+        }
+    }
+
+    /// Whether it has what its kind needs, with values an agent can use.
+    pub fn valid(&self) -> bool {
+        match self.kind {
+            RouteKind::Direct => {
+                self.domain.is_none() && self.addr.is_none() && self.proxy.is_none()
+            }
+            RouteKind::Cloudflare | RouteKind::Arvan => {
+                self.proxy.is_none()
+                    && self.domain.as_deref().is_some_and(valid_domain)
+                    && self.addr.as_deref().is_some_and(|a| {
+                        a.rsplit_once(':').is_some_and(|(h, p)| {
+                            crate::join::valid_host(h) && p.parse::<u16>().is_ok_and(|p| p > 0)
+                        })
+                    })
+            }
+            RouteKind::Proxy => {
+                self.domain.is_none()
+                    && self.addr.is_none()
+                    && self
+                        .proxy
+                        .as_deref()
+                        .is_some_and(|p| kariz::transport::socks::Socks5::parse(p).is_some())
+            }
+        }
+    }
+}
+
+/// A domain name for a CDN: two or more labels, letters, digits and `-`, no IP address.
+pub fn valid_domain(name: &str) -> bool {
+    name.len() <= 253
+        && name.contains('.')
+        && name.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && !name
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether one of an agent's routes got through when it was last tried.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteCheck {
+    /// `Route::label`.
+    pub route: String,
+    pub kind: RouteKind,
+    pub ok: bool,
+    /// How long the link took to set up, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Seconds since it was tried.
+    pub ago: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -567,6 +787,43 @@ pub struct Health {
     pub ip4: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip6: Option<String>,
+    /// Whether the far end of each of this server's private network links answers across
+    /// it (`crate::linkwatch`). Left out by agents older than 2.9.0, and when there are no
+    /// links.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<LinkAlive>,
+    /// The route the agent's link to the panel came by (`Route::label`, and the link
+    /// transport for a direct one: `direct/tcpmux`). Left out by agents older than routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// The last check of each way to the panel the agent has.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_checks: Vec<RouteCheck>,
+}
+
+/// Whether the far end of one private network link answers pings across it: a GRE or VXLAN
+/// link has no handshake, so its interface is up whether or not anything is on the other
+/// side.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkAlive {
+    /// The interface (`kz-...`).
+    pub name: String,
+    /// The far end answered within the last [`crate::linkwatch::SILENT_AFTER`].
+    pub alive: bool,
+    /// The round trip of the last answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<f64>,
+    /// Seconds since the last answer; left out when none has come since the agent began
+    /// watching the link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent_secs: Option<u64>,
+    /// Watched for [`crate::linkwatch::NEVER_AFTER`] and not one answer: the far end is not
+    /// there, has other settings, or the path drops the link's packets.
+    #[serde(default)]
+    pub never: bool,
+    /// What on this server looks to be in the way, with the fix (its firewall drops GRE).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 /// Counters of a server's network cards, as `/proc/net/dev` has them (since boot, and

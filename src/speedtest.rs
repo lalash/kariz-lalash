@@ -578,6 +578,7 @@ pub(crate) mod tests {
     fn config() -> SessionConfig {
         SessionConfig {
             stream_window: 256 * 1024,
+            max_stream_window: 0,
             max_streams: 64,
             keepalive: Duration::from_secs(30),
             coalesce: true,

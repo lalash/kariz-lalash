@@ -471,6 +471,7 @@ pub(crate) mod tests {
             connections: 1,
             max_streams: 64,
             stream_window: 256 * 1024,
+            max_stream_window: 256 * 1024,
             max_lifetime: None,
             coalesce: true,
             ping_interval: Duration::from_secs(30),

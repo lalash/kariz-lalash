@@ -12,6 +12,7 @@ fn params(key: u8) -> KcpParams {
         config: KcpConfig::default(),
         key: [key; 32],
         carrier: CarrierKind::Udp,
+        icmp_id: 0,
     }
 }
 
@@ -272,6 +273,7 @@ fn params_paqet(key: u8) -> KcpParams {
         config: KcpConfig::default(),
         key: [key; 32],
         carrier: CarrierKind::Paqet,
+        icmp_id: 0,
     }
 }
 

@@ -224,6 +224,80 @@ servers. Good to know:
   went. Each restart is in *Events* and the audit log. The timers need the panel to be running;
   a backup keeps them (since 2.7.0-beta.4).
 
+## Ways to the panel (Cloudflare, ArvanCloud, a proxy)
+
+An agent can reach the panel by more than one way, and falls back from one to the next:
+
+| Way | What the agent does |
+|---|---|
+| **Direct** | Dials the panel's address, over tcpmux, kcp, wss and quic in turn (as before) |
+| **Cloudflare** | `wss` to one of the panel's Cloudflare domains (orange cloud) |
+| **ArvanCloud** | `wss` to one of the panel's ArvanCloud domains (cloud on) |
+| **Proxy** | tcpmux, then wss, through a SOCKS5 proxy the server has (`socks5://[user:password@]host:port`) |
+
+1. **Settings, Domains:** add the domain, its CDN, the CDN's port agents dial (Cloudflare proxies
+   HTTPS on 443, 2053, 2083, 2087, 2096 and 8443) and, if you like, a clean IP of the CDN to dial
+   instead of the name. Point the domain at the panel's server (an A record, proxied). The panel
+   listens for agents behind its domains on **port 2053** while it has one. **Get one** gets a
+   Let's Encrypt certificate for the domain (port 80 must reach the server through the CDN): the
+   listener serves it for that name by itself. In Cloudflare set SSL/TLS to *Full*, and to *Full
+   (strict)* once the domain has a certificate.
+2. **Add server:** *Through Cloudflare*, *Through ArvanCloud* or *Through a proxy* make the new
+   server try that way first; the panel's address and its other domains follow as fallbacks.
+3. **Servers, Ways to the panel:** each server's list: the order (↑ ↓), which ways are on, its
+   proxy, and **Check now**. The list is sent to the agent while it is connected and kept there,
+   so it has it when it is needed: set it up before a network gets worse.
+
+The agent tries the ways in order. A way it has kept a link up on gets a second try before the
+next one; any other is passed after one failure. On a fallback, every 5 minutes it tries the ways
+before it again and moves back when one works. Every hour it checks every way (a link that only
+proves it got through: the panel lets it go and the working link stays), and the panel shows the
+result in the list and which way the link came by on the server's card.
+
+Through a CDN or a proxy the link is still the agent link: the token handshake and the encryption
+are inside the TLS the CDN opens, so neither the CDN nor the proxy can read it or pose as the
+panel. ArvanCloud's edge is inside Iran, which may keep a way open when international access is
+limited, but whether it reaches the panel abroad then is up to ArvanCloud.
+
+When a server cannot reach the panel at all, change its list on the server itself:
+
+```sh
+kariz-panel agent-routes                                    # show the list
+kariz-panel agent-routes --order cloudflare,direct          # keep these, in this order
+kariz-panel agent-routes --proxy socks5://127.0.0.1:10808   # set the proxy way (none: take it away)
+kariz-panel agent-routes --cdn cloudflare kariz.example.com kariz.example.com:2053
+systemctl restart kariz-agent
+```
+
+Once it is connected again, the panel's list for the server replaces the one on the server.
+
+## Network boost
+
+*Servers*, **Network boost** on a server: kernel settings for fast TCP over a long, lossy
+path, for every TCP connection of that server.
+
+| Setting | Stock Ubuntu | With the boost |
+|---|---|---|
+| `tcp_congestion_control` | cubic | bbr |
+| `default_qdisc` | fq_codel | fq |
+| `rmem_max`, `wmem_max` | 208 KiB | 64 MiB |
+| `tcp_rmem`, `tcp_wmem` (most) | 6 / 4 MiB | 64 MiB |
+| `netdev_max_backlog` | 1000 | 16384 |
+| `tcp_mtu_probing` | 0 | 1 |
+| `tcp_slow_start_after_idle` | 1 | 0 |
+
+BBR works on the side that **sends**. Downloads, most of the traffic, are sent by the server
+abroad, so turn it on there first. Kariz's own tunnel connections already use BBR without it
+(`[tuning] tcp_congestion`); the boost is for everything else on the server, such as the
+services behind a kernel forward (`gre`) tunnel, which send with the server's default. Between
+Iran and Germany, a download over GRE went from 7 Mbit/s with cubic to 700 Mbit/s with BBR
+on the sending side.
+
+The values the server had are saved when it is turned on and written back when it is turned
+off. The settings are written to `/etc/sysctl.d/90-kariz-boost.conf` (and `tcp_bbr` to
+`/etc/modules-load.d/kariz-boost.conf`), so they come back after a reboot. Another file
+there that sets the congestion control too (another tunnel program's) is named in the dialog.
+
 ## Make a tunnel
 
 *Tunnels*, *New tunnel* opens the wizard (it needs two connected servers):
@@ -266,7 +340,7 @@ and forgets it. So *a new token* cannot be undone if it fails half way; run it a
 ### Benchmark: which transport gets through best
 
 Not sure which transport (or which direction) to use between two servers? The **Transport** step of
-the wizard, and every tunnel's page, have a **Benchmark**. It takes about 20 seconds, makes no
+the wizard, and every tunnel's page, have a **Benchmark**. It takes a minute or two, makes no
 tunnel and changes nothing on the servers:
 
 1. **Quick check.** Every transport (`tcp` with mux, `kcp`, `ws`, `wss`, `quic`, and `paqet` over IPv4 when both servers run 2.8.0-beta.2 or newer) in **both
@@ -281,21 +355,24 @@ tunnel and changes nothing on the servers:
      link of: `tcp` with mux, `kcp` and `quic`, marked *GRE* or *VXLAN*. A filter sees the GRE or
      VXLAN packets, not what is inside them, so the transports differ there only by their own
      cost (`ws` and `wss` would only add theirs). Using such a result puts the tunnel on that
-     link's network.
+     link's network. Over a GRE link there is one more, **GRE kernel**: the kernel GRE tunnel
+     (the `gre` transport, direct only), measured with a test stream across the link.
    - **`wss` with a server name.** Without one, a `wss` test sends no server name (SNI), as a
      tunnel dialing an IP address does. A tunnel's own name (or one typed under *Try WSS with a
      server name*) has `wss` tried once more with it, to show whether a filter judges TLS by its
      name.
-2. **Speed.** The best three of those move data each way for two seconds, and the best over
-   IPv4 and over IPv6 when they are not among them.
+2. **Speed.** **Every one that got through** moves data each way for two seconds, one after the
+   other (side by side they would share the path), best of the quick check first. A chart shows
+   each one's download and upload as soon as it is measured (the one being measured pulses),
+   and a table below has, for every one, its download and upload, round trip, jitter, loss,
+   round trip while data moves and score.
 
 Each one gets a **score from 0 to 100**: speed, latency and stability (lost round trips, a slow
 handshake, latency that grows while data moves), weighted by the profile: *gaming* counts
 latency most, *ultra speed* speed. The panel shows the recommended one with why ("the fastest,
-1.4× the speed of WSS"), the others ranked, what did not get through and the likely reason, and
-says when nothing got through in one direction (that server takes no connections from the
-other: use the other mode). The rest (the others that got through, what did not and why) is
-folded under one line. **Use this** fills the wizard in (for an IPv6 result, the IPv6 address to
+1.4× the speed of WSS"), the chart, and the table of all of them ranked, with what did not get
+through and the likely reason; it says when nothing got through in one direction (that server
+takes no connections from the other: use the other mode). **Use this** fills the wizard in (for an IPv6 result, the IPv6 address to
 dial, and the tunnel listens on every address, `[::]`); on a tunnel's page **Edit with
 this** opens the edit page with it filled in, to look over and save. The last result of each pair
 of servers is kept. A benchmark is a snapshot: some filters start only after minutes or at busy

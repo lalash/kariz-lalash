@@ -4,6 +4,10 @@
 //!
 //! Like tunnels (`pair.rs`) these run in the background as steps the browser follows, and
 //! a step that fails undoes what the earlier ones did.
+//!
+//! [`recheck`] and [`recheck_mtus`] are ported in part from BackPack by Amin Mohammadi
+//! (AminMGMT), https://github.com/AminMGMT/BackPack (AGPL-3.0):
+//! `internal/tunnel/l3/kernelgre_linux.go` (`greProbeLoop`).
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -332,6 +336,8 @@ async fn bring_up(hub: &Hub, link: &Link) -> Result<(), String> {
             (LinkKind::Gre, true) => "gre6_blocked".to_owned(),
             (LinkKind::Vxlan, false) => format!("vxlan_blocked:{}", link.port),
             (LinkKind::Vxlan, true) => format!("vxlan6_blocked:{}", link.port),
+            (LinkKind::Ipip, _) => "ipip_blocked".to_owned(),
+            (LinkKind::Fou, _) => format!("fou_blocked:{}", link.port),
         })
     }
 }
@@ -404,6 +410,103 @@ async fn fit_mtu(hub: &Hub, link: Link) -> Link {
     };
     push_mtu(hub, &link).await;
     link
+}
+
+/// How often the path MTU of every link is measured again ([`recheck_mtus`]).
+pub const RECHECK_EVERY: Duration = Duration::from_secs(30 * 60);
+
+/// What one round of [`recheck_mtus`] decided for a link, for a measured `path`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Recheck {
+    /// The link already fits the path.
+    Keep,
+    /// Smaller now: lowered at once, since a link larger than its path stalls every
+    /// full-size packet.
+    Lower(u32),
+    /// The path carries more than the link has. Raised only when two rounds in a row
+    /// measured the same: one good reading of a path that comes and goes is no reason.
+    Raise(u32),
+    /// Larger for the first time: kept, and raised if the next round agrees.
+    Wait(u32),
+}
+
+/// Ported in spirit from BackPack's `greProbeLoop` (`internal/tunnel/l3/kernelgre_linux.go`,
+/// AGPL-3.0, https://github.com/AminMGMT/BackPack), which measures a GRE link's path again
+/// while it runs and lowers the link when the path carries less. Here the panel does it for
+/// both ends at once, and may also raise a link it lowered (it measures the public path, not
+/// the link, so it can see a larger one).
+///
+/// `now` is the link's MTU, `path` what was measured, `before` what the last round wanted to
+/// raise it to.
+pub fn recheck(link: &Link, now: u32, path: u32, before: Option<u32>) -> Recheck {
+    let want = crate::net::mtu_for_path(link.kind, link.ipv6, path);
+    match want.cmp(&now) {
+        std::cmp::Ordering::Equal => Recheck::Keep,
+        std::cmp::Ordering::Less => Recheck::Lower(want),
+        std::cmp::Ordering::Greater if before == Some(want) => Recheck::Raise(want),
+        std::cmp::Ordering::Greater => Recheck::Wait(want),
+    }
+}
+
+/// Measures the path MTU of every link again, and fits the link to it on both servers (in
+/// place: the tunnels over it keep their connections). A link whose MTU the admin set by
+/// hand is left alone, and so is one with a server that is offline or older than
+/// [`MTU_SINCE`] (an older agent would make the link again), or whose path does not answer
+/// (ICMP filtered). `pending` keeps, between rounds, the raises waiting for a second reading.
+pub async fn recheck_mtus(hub: &Hub, pending: &mut std::collections::HashMap<String, u32>) {
+    let Ok(links) = hub.networks.links(None) else {
+        return;
+    };
+    pending.retain(|id, _| links.iter().any(|l| &l.id == id));
+    for link in links {
+        if link.mtu_how == "set"
+            || [&link.a, &link.b]
+                .iter()
+                .any(|s| !hub.is_online(s) || !hub.agent_since(s, MTU_SINCE))
+        {
+            pending.remove(&link.id);
+            continue;
+        }
+        let Some(path) = path_mtu(hub, &link).await else {
+            continue;
+        };
+        let now = link_mtu(&link, true);
+        let mtu = match recheck(&link, now, path, pending.get(&link.id).copied()) {
+            Recheck::Keep => {
+                pending.remove(&link.id);
+                continue;
+            }
+            Recheck::Wait(want) => {
+                pending.insert(link.id.clone(), want);
+                continue;
+            }
+            Recheck::Lower(m) | Recheck::Raise(m) => m,
+        };
+        pending.remove(&link.id);
+        if hub.networks.set_mtu(&link.id, mtu, "measured").is_err() {
+            continue;
+        }
+        let link = Link {
+            mtu,
+            mtu_how: "measured".into(),
+            ..link
+        };
+        let later = push_mtu(hub, &link).await;
+        tracing::info!(link = %link.ifname, from = now, to = mtu, path, "a link's MTU now fits its path");
+        let _ = hub.db.audit(
+            "hub",
+            None,
+            &format!(
+                "link {} MTU {now} -> {mtu}: the path between its servers measured {path} bytes{}",
+                link.ifname,
+                if later.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({} get it when they connect)", later.join(", "))
+                }
+            ),
+        );
+    }
 }
 
 /// What a link's MTU is to be.
@@ -484,9 +587,13 @@ fn no_address(v6: bool) -> &'static str {
 
 /// Whether `server` can make links of `kind` (between IPv6 addresses when `v6`):
 /// connected, with an agent new enough, and a kernel that allows it. Errors: `offline:ID`,
-/// `old_agent_vxlan:ID:VERSION`, `old_agent_v6:ID:VERSION`, `no_gre:ID`, `no_vxlan:ID`,
-/// `no_gre6:ID`, `no_vxlan6:ID`.
+/// `old_agent_vxlan:ID:VERSION`, `old_agent_v6:ID:VERSION`, `old_agent_kind:ID:VERSION`
+/// (an agent that does not know IPIP or FOU), `no_gre:ID`, `no_vxlan:ID`, `no_gre6:ID`,
+/// `no_vxlan6:ID`, `no_ipip:ID`, `no_fou:ID`, `ipv4_only`.
 pub async fn check_kind(hub: &Hub, server: &str, kind: LinkKind, v6: bool) -> Result<(), String> {
+    if v6 && !kind.ipv6_ok() {
+        return Err("ipv4_only".to_owned());
+    }
     if v6 && !hub.agent_since(server, IPV6_SINCE) {
         return Err(format!("old_agent_v6:{server}:{}", hub.version_of(server)));
     }
@@ -510,6 +617,21 @@ pub async fn check_kind(hub: &Hub, server: &str, kind: LinkKind, v6: bool) -> Re
         (LinkKind::Vxlan, false) if !status.vxlan => Err(format!("no_vxlan:{server}")),
         (LinkKind::Gre, true) if !status.gre6 => Err(format!("no_gre6:{server}")),
         (LinkKind::Vxlan, true) if !status.vxlan6 => Err(format!("no_vxlan6:{server}")),
+        (LinkKind::Ipip | LinkKind::Fou, _) => {
+            let (can, what) = if kind == LinkKind::Ipip {
+                (status.ipip, "ipip")
+            } else {
+                (status.fou, "fou")
+            };
+            match can {
+                None => Err(format!(
+                    "old_agent_kind:{server}:{}",
+                    hub.version_of(server)
+                )),
+                Some(false) => Err(format!("no_{what}:{server}")),
+                Some(true) => Ok(()),
+            }
+        }
         _ => Ok(()),
     }
 }
@@ -808,6 +930,27 @@ mod tests {
             mtu_how: String::new(),
             ipv6: false,
         }
+    }
+
+    #[test]
+    fn a_smaller_path_lowers_a_link_at_once_and_a_larger_one_raises_it_on_the_second_reading() {
+        let l = link();
+        // 1472 over a 1500-byte path: nothing to do.
+        assert_eq!(recheck(&l, 1472, 1500, None), Recheck::Keep);
+        // The path shrank to 1400: 1372 now.
+        assert_eq!(recheck(&l, 1472, 1400, None), Recheck::Lower(1372));
+        // It grew back: wait for a second reading, then raise.
+        assert_eq!(recheck(&l, 1372, 1500, None), Recheck::Wait(1472));
+        assert_eq!(recheck(&l, 1372, 1500, Some(1472)), Recheck::Raise(1472));
+        // A second reading that differs waits again.
+        assert_eq!(recheck(&l, 1372, 1450, Some(1472)), Recheck::Wait(1422));
+        // VXLAN over IPv6 takes its own overhead (70 bytes).
+        let v = Link {
+            kind: LinkKind::Vxlan,
+            ipv6: true,
+            ..link()
+        };
+        assert_eq!(recheck(&v, 1430, 1400, None), Recheck::Lower(1330));
     }
 
     #[test]
