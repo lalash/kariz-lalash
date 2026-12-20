@@ -19,6 +19,11 @@
 //! CIAUB, https://github.com/CIAUB/C-Tunnel (AGPL-3.0): `scripts/ctunnel-kernel.sh`
 //! (`fou_args`: load `fou`, open the port for the inner protocol, `encap fou encap-sport
 //! auto`; the `ipip` tunnel and its FOU option; closing the port with the tunnel).
+//!
+//! The user-space links (NeoObfs, FakeTCP) are no kernel interface: the agent writes the
+//! link's config to `links/NAME.toml` beside its own and runs the core's `kariz link-run`
+//! on it as the systemd unit `kariz-link@NAME` ([`Net::ulink_up`]), which makes the TUN
+//! interface, addresses it and carries its packets (see `kariz::ulink`).
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
@@ -55,6 +60,20 @@ pub const FOU_MTU: u32 = 1472;
 /// The UDP port FOU uses unless a network says otherwise.
 pub const FOU_PORT: u16 = 5555;
 
+/// The largest MTUs of the user-space links: what a 1500-byte path leaves after their
+/// carrier and seal (`kariz::ulink::overhead`).
+pub const OBFS_MTU: u32 = PATH_MTU - kariz::ulink::overhead(kariz::ulink::Kind::Obfs);
+pub const FAKETCP_MTU: u32 = PATH_MTU - kariz::ulink::overhead(kariz::ulink::Kind::Faketcp);
+pub const AWG_MTU: u32 = PATH_MTU - kariz::ulink::overhead(kariz::ulink::Kind::Awg);
+/// The first port of a NeoObfs (UDP) or FakeTCP (TCP) network: each of its links takes a
+/// port of its own from there (see `networks::link_port`).
+pub const OBFS_PORT: u16 = 24400;
+pub const FAKETCP_PORT: u16 = 24600;
+pub const AWG_PORT: u16 = 25200;
+/// The program a user-space link runs, and its systemd unit (`kariz-link@NAME`).
+pub const KARIZ_CORE: &str = "/usr/local/bin/kariz";
+const ULINK_UNIT: &str = "kariz-link@.service";
+
 /// An IPv6 header is 20 bytes larger than an IPv4 one. (`ip6gre` is made without the
 /// 8-byte encapsulation limit option, which many networks drop.)
 pub const IPV6_EXTRA: u32 = 20;
@@ -69,6 +88,9 @@ pub fn overhead(kind: LinkKind, v6: bool) -> u32 {
         LinkKind::Vxlan => PATH_MTU - VXLAN_MTU,
         LinkKind::Ipip => PATH_MTU - IPIP_MTU,
         LinkKind::Fou => PATH_MTU - FOU_MTU,
+        LinkKind::Obfs => PATH_MTU - OBFS_MTU,
+        LinkKind::Faketcp => PATH_MTU - FAKETCP_MTU,
+        LinkKind::Awg => PATH_MTU - AWG_MTU,
     };
     if v6 {
         v4 + IPV6_EXTRA
@@ -188,6 +210,17 @@ pub fn validate(spec: &NetSpec) -> Result<(IpAddr, IpAddr, Ipv4Addr, Ipv4Addr)> 
                 bail!("a FOU link needs a UDP port");
             }
         }
+        LinkKind::Obfs | LinkKind::Faketcp | LinkKind::Awg => {
+            if spec.port == 0 {
+                bail!("a user-space link needs a port");
+            }
+            if spec.secret.len() != 64 || !spec.secret.bytes().all(|b| b.is_ascii_hexdigit()) {
+                bail!("a user-space link needs a secret of 64 hex digits");
+            }
+        }
+    }
+    if !spec.kind.userspace() && (!spec.secret.is_empty() || spec.dial) {
+        bail!("only a user-space link has a secret");
     }
     if !spec.kind.ipv6_ok() && local.is_ipv6() {
         bail!(
@@ -307,6 +340,9 @@ pub fn commands(spec: &NetSpec) -> Result<Vec<Vec<String>>> {
             s("encap-dport"),
             spec.port.to_string(),
         ],
+        (LinkKind::Obfs | LinkKind::Faketcp | LinkKind::Awg, _) => {
+            bail!("a user-space link is run by kariz-link@{}, not made with ip", spec.name)
+        }
         (LinkKind::Vxlan, _) => vec![
             s("link"),
             s("add"),
@@ -421,6 +457,8 @@ pub struct Net {
     sys: PathBuf,
     /// Whether the far end of each link answers across it ([`Net::watch_round`]).
     watch: std::sync::Mutex<crate::linkwatch::Watch>,
+    /// Where systemd's units are (`/etc/systemd/system`): `kariz-link@.service` goes there.
+    units: PathBuf,
 }
 
 impl Net {
@@ -435,6 +473,127 @@ impl Net {
             lock: tokio::sync::Mutex::new(()),
             sys: PathBuf::from("/sys/class/net"),
             watch: std::sync::Mutex::default(),
+            units: PathBuf::from("/etc/systemd/system"),
+        }
+    }
+
+    /// Like [`Net::with_exec`], with systemd's units in `units` (for the tests).
+    pub fn with_units(mut self, units: PathBuf) -> Self {
+        self.units = units;
+        self
+    }
+
+    /// Where the user-space links' configs are: `links/` beside the saved list.
+    fn links_dir(&self) -> PathBuf {
+        self.state
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map_or_else(|| PathBuf::from("/etc/kariz-panel/links"), |d| d.join("links"))
+    }
+
+    async fn systemctl(&self, args: &[&str]) -> Result<()> {
+        let (ok, text) = self
+            .exec
+            .run("systemctl", args.iter().map(|s| (*s).to_owned()).collect())
+            .await?;
+        if ok {
+            Ok(())
+        } else {
+            bail!("systemctl {} failed: {}", args.join(" "), text.trim())
+        }
+    }
+
+    /// The unit the user-space links run as, written (and systemd told) when it is missing
+    /// or different.
+    async fn ulink_unit(&self) -> Result<()> {
+        let text = format!(
+            "[Unit]\nDescription=Kariz private network link %i (user space)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart={KARIZ_CORE} link-run {}/%i.toml\nRestart=always\nRestartSec=2\nLimitNOFILE=65536\n\n[Install]\nWantedBy=multi-user.target\n",
+            self.links_dir().display()
+        );
+        let path = self.units.join(ULINK_UNIT);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+            std::fs::create_dir_all(&self.units)?;
+            std::fs::write(&path, text)
+                .with_context(|| format!("cannot write {}", path.display()))?;
+            self.systemctl(&["daemon-reload"]).await?;
+        }
+        Ok(())
+    }
+
+    /// Makes a user-space link: its config (private: it holds the secret), its unit enabled
+    /// (so it comes back at boot) and started again, then its interface, which the program
+    /// makes and addresses once it runs.
+    async fn ulink_up(&self, spec: &NetSpec) -> Result<()> {
+        let (_, remote, address, _) = validate(spec)?;
+        let IpAddr::V4(remote) = remote else {
+            bail!("a user-space link runs between IPv4 addresses only");
+        };
+        let kind = match spec.kind {
+            LinkKind::Obfs => kariz::ulink::Kind::Obfs,
+            LinkKind::Faketcp => kariz::ulink::Kind::Faketcp,
+            LinkKind::Awg => kariz::ulink::Kind::Awg,
+            other => bail!("{} is not a user-space link", other.as_str()),
+        };
+        let cfg = kariz::ulink::LinkConfig {
+            name: spec.name.clone(),
+            kind,
+            remote,
+            port: spec.port,
+            dial: spec.dial,
+            secret: spec.secret.clone(),
+            address,
+            prefix: spec.prefix,
+            mtu: spec.mtu,
+        };
+        cfg.check()?;
+        let dir = self.links_dir();
+        std::fs::create_dir_all(&dir)?;
+        crate::agent::write_private(
+            &dir.join(format!("{}.toml", spec.name)),
+            format!(
+                "# A private network link of kariz-panel, run by kariz-link@{}. Holds its secret.\n{}",
+                spec.name,
+                toml::to_string(&cfg)?
+            )
+            .as_bytes(),
+        )?;
+        self.ulink_unit().await?;
+        let unit = format!("kariz-link@{}", spec.name);
+        self.systemctl(&["enable", &unit]).await?;
+        self.systemctl(&["restart", &unit]).await?;
+        for _ in 0..50 {
+            if self.exists(&spec.name) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let log = self
+            .exec
+            .run(
+                "journalctl",
+                ["-u", unit.as_str(), "-n", "5", "--no-pager", "-o", "cat"]
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+            )
+            .await
+            .map(|(_, t)| t)
+            .unwrap_or_default();
+        bail!("{unit} did not make its interface: {}", log.trim())
+    }
+
+    /// Takes a link's interface away: a user-space link's unit is stopped and its config
+    /// removed, a kernel link's interface deleted. Already gone is fine.
+    async fn remove(&self, name: &str, kind: Option<LinkKind>) {
+        if kind.is_some_and(LinkKind::userspace) {
+            let unit = format!("kariz-link@{name}");
+            let _ = self.systemctl(&["disable", "--now", &unit]).await;
+            let _ = std::fs::remove_file(self.links_dir().join(format!("{name}.toml")));
+        } else {
+            let _ = self
+                .exec
+                .run("ip", vec!["link".into(), "del".into(), name.to_owned()])
+                .await;
         }
     }
 
@@ -479,6 +638,9 @@ impl Net {
 
     /// Makes the interface (again, if it exists) without touching the saved list.
     async fn apply(&self, spec: &NetSpec) -> Result<()> {
+        if spec.kind.userspace() {
+            return self.ulink_up(spec).await;
+        }
         let cmds = commands(spec)?;
         match spec.kind {
             LinkKind::Fou => self.fou_listen(spec.port).await?,
@@ -545,7 +707,8 @@ impl Net {
                     ..o.clone()
                 } == *spec
         });
-        if only_mtu && self.exists(&spec.name) {
+        // A user-space link reads its MTU from its config when it starts: made again.
+        if only_mtu && self.exists(&spec.name) && !spec.kind.userspace() {
             validate(spec)?;
             let s = |x: &str| x.to_owned();
             return self
@@ -603,10 +766,7 @@ impl Net {
         state.link.retain(|l| l.name != name);
         self.save(&state)?;
         // Already gone is fine.
-        let _ = self
-            .exec
-            .run("ip", vec!["link".into(), "del".into(), name.to_owned()])
-            .await;
+        self.remove(name, gone.first().map(|l| l.kind)).await;
         self.fou_release(&gone, &state.link).await;
         Ok(())
     }
@@ -619,10 +779,7 @@ impl Net {
         let state = self.load();
         for old in &state.link {
             if !wanted.iter().any(|w| w.name == old.name) {
-                let _ = self
-                    .exec
-                    .run("ip", vec!["link".into(), "del".into(), old.name.clone()])
-                    .await;
+                self.remove(&old.name, Some(old.kind)).await;
             }
         }
         let mut failed = Vec::new();
@@ -961,6 +1118,19 @@ impl Net {
                 ],
             )
             .await;
+        // A user-space link needs a TUN device and a core that runs one.
+        let (ulink, ulink_reason) = if !std::path::Path::new("/dev/net/tun").exists() {
+            (false, Some("no /dev/net/tun (the tun module, or a container without it)".to_owned()))
+        } else {
+            match self
+                .exec
+                .run(KARIZ_CORE, vec!["link-run".into(), "--help".into()])
+                .await
+            {
+                Ok((true, _)) => (true, None),
+                _ => (false, Some(format!("{KARIZ_CORE} has no link-run: update Kariz on this server"))),
+            }
+        };
         let links = self
             .load()
             .link
@@ -992,6 +1162,8 @@ impl Net {
             ipip_reason,
             fou: Some(fou),
             fou_reason,
+            ulink: Some(ulink),
+            ulink_reason,
             links,
         }
     }
@@ -1015,6 +1187,8 @@ mod tests {
             mtu: DEFAULT_MTU,
             kind: LinkKind::Gre,
             port: 0,
+            secret: String::new(),
+            dial: false,
         }
     }
 
@@ -1533,6 +1707,86 @@ mod tests {
         assert!(calls(&fake)
             .iter()
             .any(|c| c.starts_with("ip tunnel add kz-a1b2c mode gre")));
+    }
+
+    fn obfs() -> NetSpec {
+        NetSpec {
+            mtu: OBFS_MTU,
+            kind: LinkKind::Obfs,
+            port: 24401,
+            secret: "5a".repeat(32),
+            dial: true,
+            ..spec()
+        }
+    }
+
+    #[test]
+    fn a_user_space_link_is_checked_and_never_made_with_ip() {
+        assert!(validate(&obfs()).is_ok());
+        assert!(validate(&NetSpec { secret: "xy".repeat(32), ..obfs() }).is_err());
+        assert!(validate(&NetSpec { secret: String::new(), ..obfs() }).is_err());
+        assert!(validate(&NetSpec { port: 0, ..obfs() }).is_err());
+        assert!(validate(&NetSpec { mtu: OBFS_MTU + 1, ..obfs() }).is_err());
+        assert!(
+            validate(&NetSpec { secret: "5a".repeat(32), ..spec() }).is_err(),
+            "a GRE link has no secret"
+        );
+        assert!(commands(&obfs()).is_err());
+        assert!(FAKETCP_MTU < OBFS_MTU && OBFS_MTU < FOU_MTU);
+        assert!(AWG_MTU < OBFS_MTU);
+        assert!(validate(&NetSpec { kind: LinkKind::Awg, mtu: AWG_MTU, ..obfs() }).is_ok());
+        assert!(validate(&NetSpec { kind: LinkKind::Awg, mtu: AWG_MTU + 1, ..obfs() }).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_user_space_link_runs_as_its_unit_and_is_stopped_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, units, sys) = (
+            dir.path().join("net.toml"),
+            dir.path().join("units"),
+            dir.path().join("sys"),
+        );
+        // the unit's program makes the interface: here it is there at once
+        std::fs::create_dir_all(sys.join("kz-a1b2c")).unwrap();
+        let fake = Arc::new(Fake::default());
+        let net = Net::with_exec(Some(file.clone()), fake.clone())
+            .with_sys(sys)
+            .with_units(units.clone());
+        net.up(obfs()).await.unwrap();
+        let config = dir.path().join("links/kz-a1b2c.toml");
+        let cfg: kariz::ulink::LinkConfig =
+            toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(cfg.kind, kariz::ulink::Kind::Obfs);
+        assert_eq!((cfg.port, cfg.dial, cfg.mtu), (24401, true, OBFS_MTU));
+        assert_eq!(cfg.remote.to_string(), "198.51.100.7");
+        assert_eq!(cfg.address.to_string(), "10.77.0.1");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&config).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "the config holds the secret");
+        }
+        let unit = std::fs::read_to_string(units.join("kariz-link@.service")).unwrap();
+        assert!(unit.contains(&format!("{KARIZ_CORE} link-run {}/%i.toml", dir.path().join("links").display())));
+        let ran = calls(&fake);
+        assert_eq!(
+            ran,
+            vec![
+                "systemctl daemon-reload",
+                "systemctl enable kariz-link@kz-a1b2c",
+                "systemctl restart kariz-link@kz-a1b2c",
+            ]
+        );
+        assert!(!ran.iter().any(|c| c.starts_with("ip ")), "no kernel interface");
+        // taken down: the unit stops and the config (with its secret) goes
+        let fake2 = Arc::new(Fake::default());
+        Net::with_exec(Some(file), fake2.clone())
+            .with_units(units)
+            .down("kz-a1b2c")
+            .await
+            .unwrap();
+        assert_eq!(calls(&fake2), vec!["systemctl disable --now kariz-link@kz-a1b2c"]);
+        assert!(!config.exists());
     }
 
     #[tokio::test]

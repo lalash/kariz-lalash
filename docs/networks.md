@@ -60,6 +60,34 @@ address, so nothing is flooded and no multicast is needed. Its **VNI** (the numb
 VXLAN links apart) is chosen by the panel so that no two VXLAN links of a server share one: the
 kernel takes a VNI once per port on a server, whoever the other end is.
 
+## NeoObfs, FakeTCP and AmneziaWG: links in user space
+
+The four kinds above are the kernel's own tunnels: fast, but easy to recognise, and none of them
+encrypted. Where a path filters them, two more kinds are run by Kariz itself, as a program per link
+(`kariz link-run`, the systemd unit `kariz-link@NAME`). Like IPIP and FOU they carry IP packets, so
+the `gre` transport (the kernel forward) and every other transport run over them, and the
+benchmark tests them as a path of their own.
+
+| | NeoObfs | FakeTCP | AmneziaWG |
+|---|---|---|---|
+| On the wire | UDP datagrams that carry no fixed bytes: random-looking from the first byte | TLS application-data records inside one TCP connection (sequence numbers that add up), built by hand | WireGuard, with junk datagrams before each handshake, random padding before every message, and its message types moved into four secret ranges |
+| Ports | each link a UDP port of its own: the network's first port (24400 unless you pick another) plus the link's number; the same port on both servers | each link a TCP port of its own (from 24600); one end listens on it, the other dials it | each link a UDP port of its own (from 25200), like NeoObfs |
+| Added per packet | up to 78 bytes (MTU 1422) | up to 107 bytes (MTU 1393): TCP with the timestamp option, as Linux sends | up to 82 bytes (MTU 1418) |
+| Encrypted | yes: ChaCha20-Poly1305, a key per direction from the link's secret | yes, the same | yes: WireGuard's own (Noise IK with a preshared key), keys from the link's secret |
+| Passes where | UDP passes, even where GRE, IPIP and FOU are filtered | UDP is cut or slowed and TCP passes | UDP passes but WireGuard is recognised and blocked |
+| Needs on both servers | `/dev/net/tun` and Kariz 2.9.1 or newer | the same, and root (a raw socket; the program adds the firewall rules that keep the kernel from resetting the connection, as Paqet does) | `/dev/net/tun` and Kariz 2.9.1 or newer |
+
+Each link has a secret of its own, which the panel makes and gives only to the link's two agents;
+it is in the link's config on each server (`/etc/kariz-panel/links/NAME.toml`, readable by root
+only) and never on the page. Nothing inside a link is resent or ordered, so the TCP of a tunnel
+across it runs at the speed of the path, not slowed down by a TCP underneath (the reason both are
+much faster than a userspace transport over the same path).
+
+NeoObfs is NeoTunnel's NeoObfs (MIT License), FakeTCP is C-Tunnel's `faketcp` method, whose
+carrier came from BackPack's PCK, and AmneziaWG's disguise is the one BackPack configures for its
+AmneziaWG engine (both AGPL-3.0), over BoringTun's WireGuard; see NOTICE. None is wire-compatible
+with the original: a Kariz link talks to a Kariz link.
+
 ## Over IPv6
 
 A link runs between the two servers' public **IPv4** addresses, or between their **IPv6**

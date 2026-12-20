@@ -44,6 +44,12 @@ pub struct Domain {
     pub created: i64,
     /// A Let's Encrypt certificate for it is on this server.
     pub cert: bool,
+    /// When that certificate became valid and when it stops (Unix seconds), as read from it;
+    /// none when there is none or it cannot be read. Certbot renews it about 30 days before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_from: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_until: Option<i64>,
 }
 
 /// One route of a server's list, as the panel keeps it.
@@ -124,7 +130,10 @@ impl Routes {
             let Some(kind) = kind_of(&kind) else {
                 continue;
             };
-            let cert = self.cert_dir.join(&name).join("fullchain.pem").exists();
+            let path = self.cert_dir.join(&name).join("fullchain.pem");
+            let dates = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|pem| crate::certinfo::validity(&pem));
             out.push(Domain {
                 id,
                 name,
@@ -132,7 +141,9 @@ impl Routes {
                 clean_ip,
                 port,
                 created,
-                cert,
+                cert: path.exists(),
+                cert_from: dates.map(|d| d.not_before),
+                cert_until: dates.map(|d| d.not_after),
             });
         }
         Ok(out)

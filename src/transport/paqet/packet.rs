@@ -14,6 +14,9 @@ pub const IPV4_HEADER: usize = 20;
 pub const TCP_HEADER: usize = 20;
 /// The most a TCP segment can carry.
 pub const MAX_PAYLOAD: usize = (u16::MAX as usize) - TCP_HEADER;
+/// NOP, NOP and the timestamp option: what Linux puts on every data segment. A segment
+/// with no options at all stands out to a classifier that reads the TCP header.
+pub const TCP_TIMESTAMPS: usize = 12;
 
 const IPPROTO_TCP: u8 = 6;
 const FLAG_FIN: u8 = 0x01;
@@ -33,6 +36,9 @@ pub struct Incoming<'a> {
     /// The address it was sent to: the source of the replies to it (for a listener on
     /// every address, the one the peer dialed).
     pub local: Ipv4Addr,
+    /// The sender's timestamp (TSval), when the segment has the timestamp option: the
+    /// reply echoes it, as a real endpoint does.
+    pub timestamp: Option<u32>,
 }
 
 /// Builds a TCP segment (header and `payload`) for `source` -> `destination`.
@@ -48,7 +54,33 @@ pub fn build_tcp_segment(
     payload: &[u8],
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
-    let length = TCP_HEADER + payload.len();
+    build_segment(source, destination, sequence, acknowledgment, None, payload, out)
+}
+
+/// [`build_tcp_segment`] with the timestamp option (`TSval`, `TSecr`), as Linux sends.
+pub fn build_tcp_segment_ts(
+    source: SocketAddrV4,
+    destination: SocketAddrV4,
+    sequence: u32,
+    acknowledgment: u32,
+    timestamps: (u32, u32),
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    build_segment(source, destination, sequence, acknowledgment, Some(timestamps), payload, out)
+}
+
+fn build_segment(
+    source: SocketAddrV4,
+    destination: SocketAddrV4,
+    sequence: u32,
+    acknowledgment: u32,
+    timestamps: Option<(u32, u32)>,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    let options = if timestamps.is_some() { TCP_TIMESTAMPS } else { 0 };
+    let length = TCP_HEADER + options + payload.len();
     u16::try_from(length).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -61,11 +93,16 @@ pub fn build_tcp_segment(
     out.extend_from_slice(&destination.port().to_be_bytes());
     out.extend_from_slice(&sequence.to_be_bytes());
     out.extend_from_slice(&acknowledgment.to_be_bytes());
-    out.push(5 << 4);
+    out.push((((TCP_HEADER + options) / 4) as u8) << 4);
     out.push(FLAG_ACK | FLAG_PSH);
     out.extend_from_slice(&WINDOW.to_be_bytes());
     out.extend_from_slice(&[0, 0]);
     out.extend_from_slice(&[0, 0]);
+    if let Some((value, echo)) = timestamps {
+        out.extend_from_slice(&[1, 1, 8, 10]);
+        out.extend_from_slice(&value.to_be_bytes());
+        out.extend_from_slice(&echo.to_be_bytes());
+    }
     out.extend_from_slice(payload);
     let checksum = tcp_checksum(*source.ip(), *destination.ip(), out);
     out[16..18].copy_from_slice(&checksum.to_be_bytes());
@@ -138,7 +175,29 @@ pub fn parse_ipv4_tcp(packet: &[u8], local_ip: Ipv4Addr, local_port: u16) -> Opt
         peer: SocketAddrV4::new(source_ip, source_port),
         sequence: u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]),
         local: destination_ip,
+        timestamp: timestamp_of(&tcp[TCP_HEADER..data_offset]),
     })
+}
+
+/// The TSval of a segment's options, if it has the timestamp option.
+fn timestamp_of(mut options: &[u8]) -> Option<u32> {
+    while let Some(&kind) = options.first() {
+        match kind {
+            0 => return None,
+            1 => options = &options[1..],
+            _ => {
+                let len = usize::from(*options.get(1)?);
+                if len < 2 || len > options.len() {
+                    return None;
+                }
+                if kind == 8 && len == 10 {
+                    return Some(u32::from_be_bytes(options[2..6].try_into().ok()?));
+                }
+                options = &options[len..];
+            }
+        }
+    }
+    None
 }
 
 /// The TCP checksum for `source` -> `destination` with the segment's checksum field
@@ -210,6 +269,35 @@ mod tests {
         packet[16..20].copy_from_slice(&destination().ip().octets());
         packet.extend_from_slice(tcp);
         packet
+    }
+
+    #[test]
+    fn a_segment_with_timestamps_reads_back_and_its_tsval_is_kept() {
+        let mut out = Vec::new();
+        build_tcp_segment_ts(
+            source(),
+            destination(),
+            7,
+            9,
+            (0x1122_3344, 0x5566_7788),
+            b"tls",
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.len(), TCP_HEADER + TCP_TIMESTAMPS + 3);
+        assert_eq!(out[12] >> 4, 8, "a 32-byte header");
+        assert_eq!(&out[20..24], &[1, 1, 8, 10]);
+        let packet = ipv4(&out);
+        let incoming = parse_ipv4_tcp(&packet, *destination().ip(), destination().port()).unwrap();
+        assert_eq!(incoming.payload, b"tls");
+        assert_eq!(incoming.timestamp, Some(0x1122_3344));
+        // without the option, as Paqet sends: none
+        build_tcp_segment(source(), destination(), 7, 9, b"tls", &mut out).unwrap();
+        let packet = ipv4(&out);
+        let plain = parse_ipv4_tcp(&packet, *destination().ip(), destination().port()).unwrap();
+        assert_eq!(plain.timestamp, None);
+        assert_eq!(timestamp_of(&[8, 3, 0]), None, "a broken option is no timestamp");
+        assert_eq!(timestamp_of(&[1, 1, 8, 10, 0, 0, 0, 5, 0, 0, 0, 0]), Some(5));
     }
 
     #[test]

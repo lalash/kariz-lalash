@@ -134,6 +134,7 @@ impl Watch {
 pub enum Carried {
     Proto(&'static [&'static str], &'static str),
     Udp(u16),
+    Tcp(u16),
 }
 
 impl Carried {
@@ -145,7 +146,8 @@ impl Carried {
         match kind {
             LinkKind::Gre => Self::GRE,
             LinkKind::Ipip => Self::IPIP,
-            LinkKind::Vxlan | LinkKind::Fou => Self::Udp(port),
+            LinkKind::Vxlan | LinkKind::Fou | LinkKind::Obfs | LinkKind::Awg => Self::Udp(port),
+            LinkKind::Faketcp => Self::Tcp(port),
         }
     }
 
@@ -154,6 +156,7 @@ impl Carried {
             Self::Proto(_, "gre") => "GRE".into(),
             Self::Proto(..) => "IPIP".into(),
             Self::Udp(port) => format!("UDP port {port}"),
+            Self::Tcp(port) => format!("TCP port {port}"),
         }
     }
 }
@@ -189,7 +192,7 @@ pub fn firewall_block_of(rules: &str, what: Carried) -> Option<String> {
                 // the link. Connection state is read: both ends ping each other, so the
                 // other end's packets are traffic the kernel tracks, and an ESTABLISHED
                 // rule lets them in. `udp` is the module a port rule names.
-                "-m" => narrowed |= !matches!(w[1], "comment" | "conntrack" | "state" | "udp"),
+                "-m" => narrowed |= !matches!(w[1], "comment" | "conntrack" | "state" | "udp" | "tcp"),
                 "-i" | "--in-interface" | "--sport" | "-s" | "--source" => narrowed = true,
                 _ => {}
             }
@@ -197,6 +200,7 @@ pub fn firewall_block_of(rules: &str, what: Carried) -> Option<String> {
         let ours = match what {
             Carried::Proto(names, _) => names.contains(&proto),
             Carried::Udp(port) => proto == "udp" && dport.map_or(true, |d| holds(d, port)),
+            Carried::Tcp(port) => proto == "tcp" && dport.map_or(true, |d| holds(d, port)),
         };
         let everything = proto.is_empty() && !narrowed && dport.is_none();
         match target {
@@ -233,6 +237,9 @@ pub fn hint(rules: &str, tool: &str, peer: &str, what: Carried) -> Option<String
         Carried::Proto(_, p) => format!("{tool} -I INPUT -p {p} -s {peer} -j ACCEPT"),
         Carried::Udp(port) => {
             format!("{tool} -I INPUT -p udp -s {peer} --dport {port} -j ACCEPT")
+        }
+        Carried::Tcp(port) => {
+            format!("{tool} -I INPUT -p tcp -s {peer} --dport {port} -j ACCEPT")
         }
     };
     firewall_block_of(rules, what).map(|rule| {

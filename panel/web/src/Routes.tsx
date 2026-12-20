@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import * as cal from "./calendar";
 import { api, ApiError } from "./api";
 import type { Domain, RouteCheck, RouteKind, RouteSpec, ServerInfo } from "./api";
 import { describeError } from "./ops";
@@ -183,6 +184,47 @@ export function RoutesDialog({ server, onClose }: { server: ServerInfo; onClose:
 }
 
 /** Settings: the panel's domains on CDNs, a certificate for each, and how to point them at the panel. */
+/** Days left on a certificate that ends at `until` (Unix seconds): negative once it has ended. */
+export function certDaysLeft(until: number, now = Date.now()): number {
+  return Math.floor((until * 1000 - now) / 86_400_000);
+}
+
+/** A domain's certificate: until when, how many days are left (coloured as it nears its end), and a button that asks for it again. */
+function CertCell({ d, busy, onGet }: { d: Domain; busy: string; onGet: () => void }) {
+  const { t, lang, digitsOf, num } = useApp();
+  const getting = busy === `cert-${d.id}`;
+  if (!d.cert) {
+    return (
+      <button className="btn btn-quiet btn-sm" type="button" disabled={!!busy} onClick={onGet}>
+        {getting ? t("dom.certGetting") : t("dom.certGet")}
+      </button>
+    );
+  }
+  let line = <span className="ok">{t("dom.certYes")}</span>;
+  if (d.cert_until) {
+    const days = certDaysLeft(d.cert_until);
+    const kind: cal.CalendarKind = lang === "fa" ? "jalali" : "gregorian";
+    const { y, m, d: day } = cal.dateOf(kind, Math.floor(d.cert_until / 86400));
+    const month = cal.MONTHS[kind][lang][m - 1];
+    const date = digitsOf(lang === "fa" ? `${day} ${month} ${y}` : `${month} ${day}, ${y}`);
+    const cls = days < 0 ? "err" : days <= 14 ? "warn-text" : "ok";
+    line = (
+      <span className={cls} title={t("dom.certRenewsItself")}>
+        {days < 0 ? t("dom.certEnded", { date }) : t("dom.certUntil", { date, days: num(days) })}
+      </span>
+    );
+  }
+  return (
+    <div className="dom-cert">
+      {line}
+      <button className="linklike small" type="button" disabled={!!busy} onClick={onGet} title={t("dom.certRenewWhy")}>
+        <Icon name="refresh" size={14} />
+        {getting ? t("dom.certGetting") : t("dom.certRenew")}
+      </button>
+    </div>
+  );
+}
+
 export function DomainsCard() {
   const { t, toast } = useApp();
   const [domains, setDomains] = useState<Domain[] | null>(null);
@@ -273,13 +315,7 @@ export function DomainsCard() {
                   {(d.clean_ip || d.name) + ":" + d.port}
                 </td>
                 <td>
-                  {d.cert ? (
-                    <span className="ok">{t("dom.certYes")}</span>
-                  ) : (
-                    <button className="btn btn-quiet btn-sm" type="button" disabled={!!busy} onClick={() => void cert(d)}>
-                      {busy === `cert-${d.id}` ? t("dom.certGetting") : t("dom.certGet")}
-                    </button>
-                  )}
+                  <CertCell d={d} busy={busy} onGet={() => void cert(d)} />
                 </td>
                 <td>
                   <button className="btn btn-quiet btn-sm" type="button" aria-label={t("dom.delete", { name: d.name })} disabled={!!busy} onClick={() => void remove(d)}>

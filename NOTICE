@@ -44,6 +44,11 @@ From C-Tunnel (https://github.com/CIAUB/C-Tunnel):
   panel/src/net.rs (the IPIP and FOU links: commands, Net::fou_listen)
       scripts/ctunnel-kernel.sh (fou_args and the ipip tunnel with its FOU option:
       the FOU port, encap fou encap-sport auto, the port closed with the tunnel)
+  src/ulink/mod.rs (the FakeTCP link: sealed packets as TLS records in TCP
+      segments built by hand, one end dialing the other)
+      cmd/ctunnel-engine/carrier_linux.go (openFakeTCP) and udpcrypt.go
+      (tlsFramer); C-Tunnel took that carrier from BackPack's PCK
+      (internal/pck), so BackPack is credited for it too
 
 From BackPack (https://github.com/AminMGMT/BackPack):
 
@@ -57,12 +62,20 @@ From BackPack (https://github.com/AminMGMT/BackPack):
       internal/tunnel/l3/kernelgre_linux.go (runKernelGRE's keepalive pings)
   panel/src/netops.rs (recheck, recheck_mtus)
       internal/tunnel/l3/kernelgre_linux.go (greProbeLoop)
+  src/ulink/awg.rs (the AmneziaWG link's obfuscation: junk packets before a
+      handshake, s1..s4 padding, h1..h4 header ranges)
+      internal/amneziawg/config.go and config/awg.go (AWGObfuscation); WireGuard
+      itself is BoringTun (BSD-3-Clause), a library like the others in Cargo.lock
 
 From neotunnel (https://github.com/neoauroraproject/neotunnel), under the MIT
 License:
 
   panel/src/boost.rs (the list of kernel settings of the network boost)
       internal/sysctl/sysctl.go (Boost)
+  src/ulink/codec.rs and src/ulink/mod.rs (the NeoObfs link: IP packets in
+      sealed UDP datagrams with no fixed bytes; the inner header, the replay
+      window and the clock check of a fresh receiver)
+      internal/obfs/codec.go and internal/obfs/link.go
 
   Copyright (c) 2026 NeoAurora
 

@@ -1,7 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { ApiError, api, isPrivatePath, kindLabel } from "./api";
-import type { Bench, BenchCandidate, ServerInfo } from "./api";
+import { ApiError, LINK_KINDS, api, isPrivatePath, kindLabel } from "./api";
+import type { Bench, BenchCandidate, BenchScope, Link, ServerInfo } from "./api";
+import { describeError, useOp } from "./ops";
 import { useApp } from "./store";
 import { Icon, useAgo } from "./ui";
 
@@ -13,7 +14,7 @@ export interface BenchChoice {
   transport: string;
   mode: "reverse" | "direct";
   network: string | null;
-  path: "public" | "ipv6" | "gre" | "vxlan" | "ipip" | "fou";
+  path: "public" | "ipv6" | "gre" | "vxlan" | "ipip" | "fou" | "obfs" | "faketcp" | "awg";
   host: string | null;
   /** The server name a wss result was measured with. */
   sni: string | null;
@@ -32,6 +33,122 @@ export const choiceOf = (c: BenchCandidate): BenchChoice => ({
 export const isV6 = (host: string) => host.replace(/^\[|\]$/g, "").includes(":");
 
 const LABELS: Record<string, string> = { tcpmux: "TCP", kcp: "KCP", ws: "WS", wss: "WSS", quic: "QUIC", paqet: "Paqet", gre: "Kernel" };
+
+/** What the benchmark can try, by group: the directions, the transports (TCP-like, over UDP, raw, the kernel's) and the paths. */
+const MODES = ["reverse", "direct"];
+const TRANSPORT_GROUPS: { key: string; items: string[] }[] = [
+  { key: "tcp", items: ["tcpmux", "ws", "wss"] },
+  { key: "udp", items: ["kcp", "quic"] },
+  { key: "raw", items: ["paqet"] },
+  { key: "kernel", items: ["gre"] },
+];
+const TRANSPORTS = TRANSPORT_GROUPS.flatMap((g) => g.items);
+
+/** What is left out of a benchmark, kept in this browser: what is not listed is tried, so a new kind is tried too. */
+interface Skipped {
+  modes: string[];
+  transports: string[];
+  paths: string[];
+}
+const SCOPE_KEY = "kariz.bench.skip";
+const NO_SKIP: Skipped = { modes: [], transports: [], paths: [] };
+
+function loadSkipped(): Skipped {
+  try {
+    const v = JSON.parse(localStorage.getItem(SCOPE_KEY) ?? "null") as Partial<Skipped> | null;
+    const list = (x: unknown) => (Array.isArray(x) ? x.filter((s): s is string => typeof s === "string") : []);
+    return v ? { modes: list(v.modes), transports: list(v.transports), paths: list(v.paths) } : NO_SKIP;
+  } catch {
+    return NO_SKIP;
+  }
+}
+
+/** The request's lists: only what is kept, or nothing (all) when nothing of a group is left out. */
+function scopeOf(skip: Skipped, paths: string[]): BenchScope {
+  const keep = (all: string[], off: string[]) => (off.some((x) => all.includes(x)) ? all.filter((x) => !off.includes(x)) : []);
+  return { modes: keep(MODES, skip.modes), transports: keep(TRANSPORTS, skip.transports), paths: keep(paths, skip.paths) };
+}
+
+/**
+ * Which directions, transports and paths a benchmark tries, as toggles in groups (as C-Tunnel's connection test lets
+ * one pick whole families), with a few quick choices. `paths` are the ones this pair has: IPv4, IPv6 and the kinds
+ * of private link between the two servers.
+ */
+function ScopePicker({ skip, paths, onChange }: { skip: Skipped; paths: string[]; onChange: (s: Skipped) => void }) {
+  const { t } = useApp();
+  const [open, setOpen] = useState(false);
+  const on = (list: string[], x: string) => !list.includes(x);
+  const flip = (field: keyof Skipped, x: string) =>
+    onChange({ ...skip, [field]: skip[field].includes(x) ? skip[field].filter((y) => y !== x) : [...skip[field], x] });
+  const setGroup = (field: keyof Skipped, items: string[], value: boolean) =>
+    onChange({ ...skip, [field]: value ? skip[field].filter((y) => !items.includes(y)) : [...new Set([...skip[field], ...items])] });
+  const scope = scopeOf(skip, paths);
+  const count = (picked: string[] | undefined, all: string[]) => (picked?.length ? picked.length : all.length);
+  const all = !scope.modes?.length && !scope.transports?.length && !scope.paths?.length;
+  const empty = MODES.every((m) => !on(skip.modes, m)) || TRANSPORTS.every((x) => !on(skip.transports, x)) || paths.every((p) => !on(skip.paths, p));
+  const summary = all
+    ? t("bench.scope.all")
+    : t("bench.scope.some", {
+        modes: scope.modes?.length === 1 ? t(`bench.mode.${scope.modes[0]}`) : t("bench.scope.bothWays"),
+        transports: String(count(scope.transports, TRANSPORTS)),
+        paths: String(count(scope.paths, paths)),
+      });
+  const privatePaths = paths.filter(isPrivatePath);
+  const quick: [string, Skipped][] = [
+    ["all", NO_SKIP],
+    ["direct", { ...NO_SKIP, modes: ["reverse"] }],
+    ["reverse", { ...NO_SKIP, modes: ["direct"] }],
+    ...(privatePaths.length ? ([["links", { ...NO_SKIP, paths: paths.filter((p) => !isPrivatePath(p)) }]] as [string, Skipped][]) : []),
+    ...(privatePaths.length ? ([["kernel", { ...NO_SKIP, modes: ["reverse"], transports: TRANSPORTS.filter((x) => x !== "gre") }]] as [string, Skipped][]) : []),
+  ];
+  const chip = (field: keyof Skipped, x: string, label: string) => (
+    <button key={x} type="button" className="chip bench-chip" aria-pressed={on(skip[field], x)} onClick={() => flip(field, x)}>
+      {label}
+    </button>
+  );
+  return (
+    <div className="bench-scope">
+      <button className="linklike small" type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Icon name="settings" size={14} />
+        {t("bench.scope.title")}: <b>{summary}</b>
+      </button>
+      {open && (
+        <div className="bench-scope-body">
+          <div className="bench-scope-row" role="group" aria-label={t("bench.scope.quick")}>
+            {quick.map(([k, s]) => (
+              <button key={k} type="button" className="btn btn-sm btn-ghost" onClick={() => onChange(s)}>
+                {t(`bench.scope.q.${k}`)}
+              </button>
+            ))}
+          </div>
+          <div className="bench-scope-row" role="group" aria-label={t("bench.scope.modes")}>
+            <span className="small muted">{t("bench.scope.modes")}</span>
+            {MODES.map((m) => chip("modes", m, t(`bench.mode.${m}`)))}
+          </div>
+          {TRANSPORT_GROUPS.map((g) => (
+            <div key={g.key} className="bench-scope-row" role="group" aria-label={t(`bench.scope.g.${g.key}`)}>
+              <label className="small muted bench-scope-group">
+                <input
+                  type="checkbox"
+                  checked={g.items.every((x) => on(skip.transports, x))}
+                  onChange={(e) => setGroup("transports", g.items, e.target.checked)}
+                />
+                {t(`bench.scope.g.${g.key}`)}
+              </label>
+              {g.items.map((x) => chip("transports", x, LABELS[x] ?? x))}
+            </div>
+          ))}
+          <div className="bench-scope-row" role="group" aria-label={t("bench.scope.paths")}>
+            <span className="small muted">{t("bench.scope.paths")}</span>
+            {paths.map((p) => chip("paths", p, p === "public" ? "IPv4" : p === "ipv6" ? "IPv6" : kindLabel(p)))}
+          </div>
+          <p className="small muted">{t("bench.scope.note")}</p>
+          {empty && <p className="err small">{t("bench.scope.empty")}</p>}
+        </div>
+      )}
+    </div>
+  );
+}
 /** A transport as the benchmark shows it. */
 export const benchLabel = (transport: string) => LABELS[transport] ?? transport.toUpperCase();
 
@@ -140,6 +257,31 @@ export function BenchPanel({
   const runId = useRef<string | null>(null);
   const uid = useId();
   const sniBad = sni.trim() !== "" && !SNI.test(sni.trim());
+  // The private network links: a pair without one has no kernel (GRE) candidate, so the
+  // benchmark offers to make a GRE link between them and run again.
+  const [links, setLinks] = useState<Link[] | null>(null);
+  const [linkOpId, setLinkOpId] = useState<string | null>(null);
+  const [linkError, setLinkError] = useState("");
+  const linkOp = useOp(linkOpId);
+  const linking = !!linkOpId && (!linkOp || linkOp.state === "running");
+  const loadLinks = () =>
+    api
+      .networks()
+      .then((r) => setLinks(r.links))
+      .catch(() => setLinks(null));
+  const linked = !!links?.some((l) => (l.a === entry && l.b === exit) || (l.a === exit && l.b === entry));
+  // What a run tries (the picker), and the paths this pair has: IPv4, IPv6, and its private links' kinds.
+  const [skip, setSkipRaw] = useState<Skipped>(loadSkipped);
+  const setSkip = (s: Skipped) => {
+    setSkipRaw(s);
+    try {
+      localStorage.setItem(SCOPE_KEY, JSON.stringify(s));
+    } catch {
+      /* private mode: kept for this page only */
+    }
+  };
+  const pairKinds = LINK_KINDS.filter((k) => links?.some((l) => l.kind === k && ((l.a === entry && l.b === exit) || (l.a === exit && l.b === entry))));
+  const scopePaths = ["public", "ipv6", ...pairKinds];
 
   useEffect(() => {
     setSni(sniGiven);
@@ -160,6 +302,13 @@ export function BenchPanel({
       alive = false;
     };
   }, [entry, exit]);
+
+  useEffect(() => {
+    setLinks(null);
+    setLinkOpId(null);
+    setLinkError("");
+    void loadLinks();
+  }, [entry, exit]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A run is followed until it ends.
   useEffect(() => {
@@ -185,18 +334,40 @@ export function BenchPanel({
     setStarting(true);
     setShowDetails(false);
     try {
-      const { id } = await api.benchStart(entry, exit, profile, port, sni.trim() || undefined);
+      const { id } = await api.benchStart(entry, exit, profile, port, sni.trim() || undefined, scopeOf(skip, scopePaths));
       setNow(Date.now());
       setBench(await api.benchState(id));
     } catch (e) {
       const code = e instanceof ApiError ? e.code : String(e);
       if (code.startsWith("offline:")) setError(t("bench.err.serverOff", { name: name(code.split(":")[1]) }));
       else if (code === "busy") setError(t("bench.err.running"));
+      else if (code === "nothing_to_test") setError(t("bench.err.nothing"));
       else setError(t("bench.err.start", { why: code }));
     } finally {
       setStarting(false);
     }
   };
+
+  const makeLink = async () => {
+    setLinkError("");
+    try {
+      setLinkOpId((await api.linkPairGre(entry, exit)).op);
+    } catch (e) {
+      setLinkError(describeError(t, e instanceof ApiError ? e.code : String(e), names));
+    }
+  };
+
+  // The link is made: the benchmark runs again, with the kernel tunnel across it.
+  useEffect(() => {
+    if (!linkOp || linkOp.state === "running") return;
+    if (linkOp.state === "failed") {
+      setLinkError(describeError(t, linkOp.error ?? "", names));
+      setLinkOpId(null);
+      return;
+    }
+    setLinkOpId(null);
+    void loadLinks().then(() => start());
+  }, [linkOp?.state]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const stop = () => {
     if (bench) void api.benchStop(bench.id).catch(() => {});
@@ -241,6 +412,24 @@ export function BenchPanel({
     </div>
   );
 
+  // No private link between the two: say why the kernel tunnel is missing, and offer one.
+  const linkOffer = links && !linked && (
+    <div className="bench-link-offer">
+      <Icon name="link" size={18} />
+      <p className="small">{t("bench.link.none")}</p>
+      <button className="btn btn-sm btn-ghost" type="button" disabled={linking || starting} onClick={() => void makeLink()}>
+        {linking ? t("bench.link.making") : t("bench.link.make")}
+      </button>
+      {linkError && (
+        <p className="err small" role="alert">
+          {linkError}
+        </p>
+      )}
+    </div>
+  );
+
+  const scopePicker = <ScopePicker skip={skip} paths={scopePaths} onChange={setSkip} />;
+
   const errorLine = error && (
     <p className="err small" role="alert">
       {error}
@@ -263,6 +452,8 @@ export function BenchPanel({
           </div>
           {startButton(t("bench.run"), true)}
         </div>
+        {scopePicker}
+        {linkOffer}
         {sniField}
         {errorLine}
       </div>
@@ -517,6 +708,8 @@ export function BenchPanel({
       {cands.some((c) => isPrivatePath(c.path)) && <p className="small muted">{t("bench.gre.why")}</p>}
       <p className="small muted">{t("bench.snapshot")}</p>
 
+      {scopePicker}
+      {linkOffer}
       {sniField}
       {errorLine}
     </div>

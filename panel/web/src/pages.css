@@ -1379,6 +1379,47 @@ label.sp-opt { display: inline-flex; align-items: center; gap: var(--sp-2); min-
 .bench-intro h4 { margin: 0; font-size: var(--fs-md); font-weight: 600; }
 .bench-intro p { margin: 2px 0 0; color: var(--text-3); font-size: var(--fs-xs); }
 
+/* a domain's certificate: until when and the days left, then a quiet button to ask again */
+.dom-cert { display: grid; gap: 2px; justify-items: start; }
+.dom-cert .linklike { display: inline-flex; align-items: center; gap: 4px; color: var(--text-3); }
+
+/* what a benchmark tries: a quiet line, then groups of toggles */
+.bench-scope > .linklike { display: inline-flex; align-items: center; gap: 6px; color: var(--text-3); }
+.bench-scope > .linklike b { color: var(--text-2); font-weight: 600; }
+.bench-scope-body {
+  display: grid;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
+  border: var(--hairline) solid var(--card-edge);
+  border-radius: var(--r-3);
+}
+.bench-scope-body p { margin: 0; }
+.bench-scope-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.bench-scope-row > .small.muted:first-child { min-width: 7.5rem; }
+.bench-scope-group { display: inline-flex; align-items: center; gap: 6px; min-width: 7.5rem; cursor: pointer; }
+.bench-chip { min-height: 30px; padding: 0 var(--sp-3); }
+.bench-chip[aria-pressed="true"] { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+.bench-chip[aria-pressed="false"] { opacity: 0.6; text-decoration: line-through; }
+
+/* a pair without a private link: why the kernel tunnel is missing, and a button to link them */
+.bench-link-offer {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: var(--sp-2) var(--sp-3);
+  align-items: center;
+  padding: var(--sp-2) var(--sp-4);
+  border: var(--hairline) dashed var(--card-edge);
+  border-radius: var(--r-3);
+  color: var(--text-3);
+}
+.bench-link-offer p { margin: 0; }
+.bench-link-offer .err { grid-column: 1 / -1; }
+@media (max-width: 560px) {
+  .bench-link-offer { grid-template-columns: auto minmax(0, 1fr); }
+  .bench-link-offer .btn { grid-column: 1 / -1; justify-self: start; }
+}
+
 /* the server name to try wss with */
 .bench-sni > .linklike { display: inline-flex; align-items: center; gap: 6px; color: var(--text-3); }
 .bench-sni-field { display: grid; gap: 4px; max-width: 420px; }

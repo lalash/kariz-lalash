@@ -11,6 +11,7 @@ pub mod proto;
 pub mod proxy_header;
 pub mod session;
 pub mod transport;
+pub mod ulink;
 
 mod auto;
 mod channel;

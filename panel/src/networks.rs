@@ -146,6 +146,20 @@ pub struct Link {
     pub mtu_how: String,
     /// It runs between its servers' IPv6 addresses, not their IPv4 ones.
     pub ipv6: bool,
+    /// A user-space link's secret: given to its two servers' agents, never shown.
+    #[serde(skip)]
+    pub secret: String,
+}
+
+/// The port of a link: its network's, except for a user-space link, which takes a port of
+/// its own counted from the network's by its key (a key no other link of either server
+/// has), so two links of a server never share one.
+pub fn link_port(kind: LinkKind, net_port: u16, key: u32) -> Option<u16> {
+    if kind.userspace() {
+        u16::try_from(u32::from(net_port) + key.checked_sub(1)?).ok()
+    } else {
+        Some(net_port)
+    }
 }
 
 /// Which servers a link joins, and how a set of servers is joined.
@@ -239,6 +253,10 @@ impl Networks {
             LinkKind::Ipip => 0,
             LinkKind::Fou if port == 0 => crate::net::FOU_PORT,
             LinkKind::Fou => port,
+            LinkKind::Obfs if port == 0 => crate::net::OBFS_PORT,
+            LinkKind::Faketcp if port == 0 => crate::net::FAKETCP_PORT,
+            LinkKind::Awg if port == 0 => crate::net::AWG_PORT,
+            LinkKind::Obfs | LinkKind::Faketcp | LinkKind::Awg => port,
         };
         if ipv6 && !kind.ipv6_ok() {
             bail!("ipv4_only");
@@ -315,7 +333,7 @@ impl Networks {
         let conn = self.db.conn();
         let mut stmt = conn.prepare(
             "SELECT l.id, l.network, l.a, l.b, l.subnet, l.addr_a, l.addr_b, l.gre_key, l.ifname,
-                    l.created, n.kind, n.port, l.mtu, l.mtu_how, l.ipv6
+                    l.created, n.kind, n.port, l.mtu, l.mtu_how, l.ipv6, l.secret
              FROM net_links l JOIN networks n ON n.id = l.network
              WHERE (?1 IS NULL OR l.network = ?1) ORDER BY l.created, l.id",
         )?;
@@ -332,10 +350,15 @@ impl Networks {
                 ifname: r.get(8)?,
                 created: r.get(9)?,
                 kind: kind_of(&r.get::<_, String>(10)?),
-                port: r.get(11)?,
+                port: {
+                    let kind = kind_of(&r.get::<_, String>(10)?);
+                    let net_port: u16 = r.get(11)?;
+                    link_port(kind, net_port, r.get(7)?).unwrap_or(net_port)
+                },
                 mtu: r.get(12)?,
                 mtu_how: r.get(13)?,
                 ipv6: r.get(14)?,
+                secret: r.get(15)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -445,7 +468,9 @@ impl Networks {
                     LinkKind::Gre | LinkKind::Fou | LinkKind::Ipip => {
                         "SELECT gre_key FROM net_links WHERE a = ?1 AND b = ?2"
                     }
-                    LinkKind::Vxlan => {
+                    // A user-space link's port comes from its key (`link_port`): a key no
+                    // link of either server has gives each link a port of its own.
+                    LinkKind::Vxlan | LinkKind::Obfs | LinkKind::Faketcp | LinkKind::Awg => {
                         "SELECT gre_key FROM net_links WHERE a IN (?1, ?2) OR b IN (?1, ?2)"
                     }
                 };
@@ -456,6 +481,12 @@ impl Networks {
             let gre_key = (1u32..=VNI_MAX)
                 .find(|k| !taken.contains(k))
                 .ok_or_else(|| anyhow!("pool_full"))?;
+            let link_port = link_port(kind, port, gre_key).ok_or_else(|| anyhow!("pool_full"))?;
+            let secret = if kind.userspace() {
+                random_hex(32)?
+            } else {
+                String::new()
+            };
             let mut id = random_hex(6)?;
             for _ in 0..32 {
                 let ifname = format!("kz-{}", &id[..5]);
@@ -485,17 +516,18 @@ impl Networks {
                 gre_key,
                 created: now(),
                 kind,
-                port,
+                port: link_port,
                 mtu: 0,
                 mtu_how: String::new(),
                 ipv6,
+                secret,
             };
             tx.execute(
-                "INSERT INTO net_links (id, network, a, b, subnet, addr_a, addr_b, gre_key, ifname, created, ipv6)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                "INSERT INTO net_links (id, network, a, b, subnet, addr_a, addr_b, gre_key, ifname, created, ipv6, secret)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     link.id, link.network, link.a, link.b, link.subnet, link.addr_a, link.addr_b,
-                    link.gre_key, link.ifname, link.created, link.ipv6
+                    link.gre_key, link.ifname, link.created, link.ipv6, link.secret
                 ],
             )?;
             made.push(link);
@@ -778,6 +810,57 @@ mod tests {
             again[0].subnet, first[0].subnet,
             "a freed subnet is used again"
         );
+    }
+
+    #[test]
+    fn a_user_space_link_has_a_secret_and_a_port_no_other_link_of_its_servers_has() {
+        let n = nets();
+        let obfs = n
+            .create_network_of("o", "10.77.0.0/16", LinkKind::Obfs, 0, &[])
+            .unwrap();
+        assert_eq!(obfs.port, crate::net::OBFS_PORT);
+        let ft = n
+            .create_network_of("t", "10.78.0.0/16", LinkKind::Faketcp, 0, &[])
+            .unwrap();
+        assert_eq!(ft.port, crate::net::FAKETCP_PORT);
+        let awg = n
+            .create_network_of("w", "10.81.0.0/16", LinkKind::Awg, 0, &[])
+            .unwrap();
+        assert_eq!(awg.port, crate::net::AWG_PORT);
+        assert_eq!(
+            format!(
+                "{:#}",
+                n.create_network_with("o6", "10.79.0.0/16", LinkKind::Obfs, 0, true, &[])
+                    .unwrap_err()
+            ),
+            "ipv4_only"
+        );
+        let ab = n
+            .create_links(&obfs.id, &[("a".into(), "b".into())], &Routes::new())
+            .unwrap();
+        let ac = n
+            .create_links(&obfs.id, &[("a".into(), "c".into())], &Routes::new())
+            .unwrap();
+        // two links of server a: two keys, so two ports
+        assert_ne!(ab[0].port, ac[0].port);
+        assert_eq!(ab[0].port, crate::net::OBFS_PORT + ab[0].gre_key as u16 - 1);
+        assert_eq!(ab[0].secret.len(), 64);
+        assert_ne!(ab[0].secret, ac[0].secret);
+        // read back as made, and never in what the page is sent
+        let back = n.links(Some(&obfs.id)).unwrap();
+        assert_eq!(back[0].port, ab[0].port);
+        assert_eq!(back[0].secret, ab[0].secret);
+        assert!(!serde_json::to_string(&back[0]).unwrap().contains(&ab[0].secret));
+        let t = n
+            .create_links(&ft.id, &[("b".into(), "c".into())], &Routes::new())
+            .unwrap();
+        assert_eq!(t[0].kind, LinkKind::Faketcp);
+        let gre = n.create_network("g", "10.80.0.0/16", &[]).unwrap();
+        let g = n
+            .create_links(&gre.id, &[("a".into(), "b".into())], &Routes::new())
+            .unwrap();
+        assert!(g[0].secret.is_empty(), "a kernel link has no secret");
+        assert_eq!(link_port(LinkKind::Obfs, 65535, 2), None);
     }
 
     #[test]

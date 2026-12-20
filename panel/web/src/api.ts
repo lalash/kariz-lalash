@@ -111,6 +111,9 @@ export interface Domain {
   port: number;
   created: number;
   cert: boolean;
+  /** When its certificate became valid and when it stops (Unix seconds), as read from it. */
+  cert_from?: number;
+  cert_until?: number;
 }
 
 /** The entry side's health probe (2.4): a connection made the way a user's is, to the target. */
@@ -289,23 +292,52 @@ export interface BoostState {
 }
 
 /** How a private network's links are made. */
-export type LinkKind = "gre" | "vxlan" | "ipip" | "fou";
+export type LinkKind = "gre" | "vxlan" | "ipip" | "fou" | "obfs" | "faketcp" | "awg";
 
-/** Whether a benchmark path goes across a private network link (GRE, IPIP, FOU or VXLAN). */
-export const isPrivatePath = (path: string) => path === "gre" || path === "vxlan" || path === "ipip" || path === "fou";
+/** The link kinds, in the order the page lists them. */
+export const LINK_KINDS: LinkKind[] = ["gre", "ipip", "fou", "vxlan", "obfs", "faketcp", "awg"];
 
-/** "GRE", "VXLAN", "IPIP" or "FOU", as a label. */
+/** Whether a benchmark path goes across a private network link (GRE, IPIP, FOU, VXLAN, NeoObfs or FakeTCP). */
+export const isPrivatePath = (path: string) => (LINK_KINDS as string[]).includes(path);
+
+/** "GRE", "VXLAN", "IPIP", "FOU", "NeoObfs" or "FakeTCP", as a label. */
 export const kindLabel = (kind: LinkKind | string | undefined) =>
-  kind === "vxlan" ? "VXLAN" : kind === "ipip" ? "IPIP" : kind === "fou" ? "FOU" : "GRE";
+  kind === "vxlan"
+    ? "VXLAN"
+    : kind === "ipip"
+      ? "IPIP"
+      : kind === "fou"
+        ? "FOU"
+        : kind === "obfs"
+          ? "NeoObfs"
+          : kind === "faketcp"
+            ? "FakeTCP"
+            : kind === "awg"
+              ? "AmneziaWG"
+              : "GRE";
+
+/** Whether a link kind is a program of its own (NeoObfs, FakeTCP): each link takes its own port from the network's. */
+export const userspaceKind = (kind: LinkKind | undefined) => kind === "obfs" || kind === "faketcp" || kind === "awg";
 
 /** Whether a link kind carries IP packets, so the kernel forward transport can run over it. */
 export const routedKind = (kind: LinkKind | undefined) => kind !== "vxlan";
 
 /** Whether a link kind may run between IPv6 addresses. */
-export const v6Kind = (kind: LinkKind | undefined) => kind !== "ipip" && kind !== "fou";
+export const v6Kind = (kind: LinkKind | undefined) => kind === undefined || kind === "gre" || kind === "vxlan";
 
-/** Whether a link kind takes a UDP port, and the port it takes unless told otherwise. */
-export const portOf = (kind: LinkKind | undefined): number | null => (kind === "vxlan" ? 4789 : kind === "fou" ? 5555 : null);
+/** Whether a link kind takes a port, and the port it takes unless told otherwise (the first one, for NeoObfs and FakeTCP). */
+export const portOf = (kind: LinkKind | undefined): number | null =>
+  kind === "vxlan" ? 4789 : kind === "fou" ? 5555 : kind === "obfs" ? 24400 : kind === "faketcp" ? 24600 : kind === "awg" ? 25200 : null;
+
+/** The protocol of a link kind's port. */
+export const portProto = (kind: LinkKind | undefined) => (kind === "faketcp" ? "TCP" : "UDP");
+
+/** What a benchmark tries: the directions, transports and paths; an empty list is all of them. */
+export interface BenchScope {
+  modes?: string[];
+  transports?: string[];
+  paths?: string[];
+}
 
 /** The panel's address on a private (GRE or VXLAN) network link to another server: what that server's agent can dial. */
 export interface GreAddr {
@@ -788,8 +820,8 @@ export const api = {
   history: (key: string, range: string) => call<{ points: [number, number][] }>("GET", `history?key=${encodeURIComponent(key)}&range=${range}`),
   events: (limit = 100) => call<{ events: EventRow[] }>("GET", `events?limit=${limit}`),
   logs: (name: string, lines = 200) => call<{ lines: LogLine[] }>("GET", `logs?name=${encodeURIComponent(name)}&lines=${lines}`),
-  benchStart: (entry: string, exit: string, profile: string, port: number, sni?: string) =>
-    call<{ id: string }>("POST", "bench", { entry, exit, profile, port, ...(sni ? { sni } : {}) }),
+  benchStart: (entry: string, exit: string, profile: string, port: number, sni?: string, scope: BenchScope = {}) =>
+    call<{ id: string }>("POST", "bench", { entry, exit, profile, port, ...(sni ? { sni } : {}), ...scope }),
   benchState: (id: string) => call<Bench>("GET", `bench?id=${encodeURIComponent(id)}`),
   benchStop: (id: string) => call<object>("POST", "bench/stop", { id }),
   benchLast: (entry: string, exit: string) => call<{ bench: Bench | null }>("GET", `bench/last?entry=${encodeURIComponent(entry)}&exit=${encodeURIComponent(exit)}`),
@@ -808,6 +840,8 @@ export const api = {
   deleteNetwork: (id: string, links = false, force = false) => call<NetDeleted>("POST", "networks/delete", { id, links, force }),
   /** `ipv6`: between the servers' IPv6 addresses (left out: as the network's links are). */
   createLinks: (network: string, servers: string[], hub?: string, ipv6?: boolean) => call<{ op: string }>("POST", "networks/links", { network, servers, hub, ipv6 }),
+  /** A GRE link between two servers, in the first GRE network (made if there is none). */
+  linkPairGre: (a: string, b: string) => call<{ op: string }>("POST", "networks/links", { network: "", kind: "gre", servers: [a, b] }),
   /** Moves a link between its servers' IPv4 and IPv6 addresses (an operation to follow). */
   setLinkFamily: (id: string, ipv6: boolean) => call<{ op: string }>("POST", "networks/links/family", { id, ipv6 }),
   /** `force`: delete a link that an offline server's agent reaches the panel through. */

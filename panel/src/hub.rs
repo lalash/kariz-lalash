@@ -1335,6 +1335,9 @@ impl Hub {
             LinkKind::Vxlan => "kariz-vxlan",
             LinkKind::Ipip => "kariz-ipip",
             LinkKind::Fou => "kariz-fou",
+            LinkKind::Obfs => "kariz-obfs",
+            LinkKind::Faketcp => "kariz-faketcp",
+            LinkKind::Awg => "kariz-awg",
         };
         // A name taken by a network of the other kind gets a number.
         let name = (1..)

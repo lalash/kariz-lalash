@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useState } from "react";
-import { ApiError, api, kindLabel, portOf, v6Kind } from "./api";
+import { ApiError, api, kindLabel, portOf, portProto, userspaceKind, v6Kind } from "./api";
 import type { Link, LinkAlive, LinkKind, Network, ServerInfo } from "./api";
 import { Checklist, describeError, useOp } from "./ops";
 import { useApp } from "./store";
@@ -8,7 +8,8 @@ import { Card, Dialog, Empty, Icon, Seg } from "./ui";
 /** A network's kind as a short tag: `GRE`, `IPIP`, `VXLAN · UDP 4789`, `FOU · UDP 5555`, and `· IPv6` for one over IPv6. */
 export function kindTag(n: { kind?: LinkKind; port?: number; ipv6?: boolean }): string {
   const usual = portOf(n.kind);
-  return kindLabel(n.kind) + (usual !== null ? ` · UDP ${n.port || usual}` : "") + (n.ipv6 ? " · IPv6" : "");
+  const from = userspaceKind(n.kind) ? "+" : "";
+  return kindLabel(n.kind) + (usual !== null ? ` · ${portProto(n.kind)} ${n.port || usual}${from}` : "") + (n.ipv6 ? " · IPv6" : "");
 }
 
 /**
@@ -156,6 +157,9 @@ function NewNetwork({ onClose, servers }: { onClose: () => void; servers: Server
             ["ipip", "IPIP"],
             ["fou", "FOU"],
             ["vxlan", "VXLAN"],
+            ["obfs", "NeoObfs"],
+            ["faketcp", "FakeTCP"],
+            ["awg", "AmneziaWG"],
           ]}
           onChange={setKind}
         />
@@ -166,7 +170,7 @@ function NewNetwork({ onClose, servers }: { onClose: () => void; servers: Server
         <div className="field">
           <label htmlFor="nn-port">{t("net.port")}</label>
           <input className="text mono" id="nn-port" dir="ltr" inputMode="numeric" value={port} onChange={(e) => setPort(e.target.value)} />
-          <span className="help">{t(kind === "fou" ? "net.portHelpFou" : "net.portHelp")}</span>
+          <span className="help">{t(kind === "fou" ? "net.portHelpFou" : userspaceKind(kind) ? "net.portHelpUlink" : "net.portHelp", { proto: portProto(kind) })}</span>
           {!portOk && <span className="err">{t("net.portBad")}</span>}
         </div>
       )}
@@ -296,7 +300,8 @@ function AddLinks({ network, servers, onClose }: { network: Network; servers: Se
 
 /** The bytes a link of this kind adds to every packet (GRE with its key, IPIP, FOU: IPIP and UDP, or VXLAN). */
 function overhead(l: Link): number {
-  const v4 = l.kind === "vxlan" ? 50 : l.kind === "ipip" ? 20 : 28;
+  // NeoObfs and FakeTCP: their carrier, the seal (42) and at most 8 bytes of padding (kariz::ulink::overhead).
+  const v4 = l.kind === "vxlan" ? 50 : l.kind === "ipip" ? 20 : l.kind === "obfs" ? 78 : l.kind === "faketcp" ? 107 : l.kind === "awg" ? 82 : 28;
   return v4 + (l.ipv6 ? 20 : 0);
 }
 
@@ -740,7 +745,7 @@ export function NetworksPage({ servers, onChanged, onOpenTunnel }: { servers: Se
                                   {h}
                                 </span>
                               ))}
-                              {!hints.length && <span className="muted">{t(l.kind === "vxlan" ? "net.alive.whyVxlan" : l.kind === "ipip" ? "net.alive.whyIpip" : l.kind === "fou" ? "net.alive.whyFou" : "net.alive.whyGre")}</span>}
+                              {!hints.length && <span className="muted">{t(l.kind === "vxlan" ? "net.alive.whyVxlan" : l.kind === "ipip" ? "net.alive.whyIpip" : l.kind === "fou" ? "net.alive.whyFou" : userspaceKind(l.kind) ? "net.alive.whyUlink" : "net.alive.whyGre", { proto: portProto(l.kind), port: String(l.port) })}</span>}
                             </div>
                           )}
                         </td>
@@ -750,7 +755,7 @@ export function NetworksPage({ servers, onChanged, onOpenTunnel }: { servers: Se
                           </span>
                         </td>
                         <td className="mono hide-sm" dir="ltr">
-                          {l.kind === "vxlan" ? `VNI ${l.gre_key} · ` : l.kind === "ipip" || l.kind === "fou" ? "" : `${l.gre_key} · `}{l.ifname}
+                          {l.kind === "vxlan" ? `VNI ${l.gre_key} · ` : userspaceKind(l.kind) ? `${portProto(l.kind)} ${l.port} · ` : l.kind === "ipip" || l.kind === "fou" ? "" : `${l.gre_key} · `}{l.ifname}
                         </td>
                         <td className="lk-mtu" data-label={t("net.mtu")}>
                           <button className="mtu-btn" type="button" aria-label={t("net.mtuTitle", { a: name(l.a), b: name(l.b) })} onClick={() => setFitting(l)}>

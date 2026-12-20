@@ -91,6 +91,9 @@ pub(crate) fn spec_for(link: &Link, server: &str, local: &str, remote: &str, mtu
         mtu,
         kind: link.kind,
         port: link.port,
+        secret: link.secret.clone(),
+        // A user-space link's `a` end dials the other (FakeTCP) and is side 0 of its keys.
+        dial: link.kind.userspace() && first,
     }
 }
 
@@ -338,6 +341,9 @@ async fn bring_up(hub: &Hub, link: &Link) -> Result<(), String> {
             (LinkKind::Vxlan, true) => format!("vxlan6_blocked:{}", link.port),
             (LinkKind::Ipip, _) => "ipip_blocked".to_owned(),
             (LinkKind::Fou, _) => format!("fou_blocked:{}", link.port),
+            (LinkKind::Obfs, _) => format!("obfs_blocked:{}", link.port),
+            (LinkKind::Faketcp, _) => format!("faketcp_blocked:{}", link.port),
+            (LinkKind::Awg, _) => format!("awg_blocked:{}", link.port),
         })
     }
 }
@@ -632,6 +638,14 @@ pub async fn check_kind(hub: &Hub, server: &str, kind: LinkKind, v6: bool) -> Re
                 Some(true) => Ok(()),
             }
         }
+        (LinkKind::Obfs | LinkKind::Faketcp | LinkKind::Awg, _) => match status.ulink {
+            None => Err(format!(
+                "old_agent_kind:{server}:{}",
+                hub.version_of(server)
+            )),
+            Some(false) => Err(format!("no_ulink:{server}")),
+            Some(true) => Ok(()),
+        },
         _ => Ok(()),
     }
 }
@@ -929,6 +943,7 @@ mod tests {
             mtu: 0,
             mtu_how: String::new(),
             ipv6: false,
+            secret: String::new(),
         }
     }
 

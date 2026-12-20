@@ -71,6 +71,8 @@ async fn two_servers_are_benchmarked_scored_and_the_result_kept() {
         port: 0,
         modes: Vec::new(),
         sni: Some("front.example".into()),
+        transports: Vec::new(),
+        paths: Vec::new(),
         hosts: HashMap::from([
             (LOCAL.to_owned(), "127.0.0.1".to_owned()),
             (remote.clone(), "127.0.0.1".to_owned()),

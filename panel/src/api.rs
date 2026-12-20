@@ -2470,6 +2470,9 @@ async fn network_create(
                 LinkKind::Vxlan => format!("VXLAN, UDP {}", n.port),
                 LinkKind::Ipip => "IPIP".to_owned(),
                 LinkKind::Fou => format!("FOU, UDP {}", n.port),
+                LinkKind::Obfs => format!("NeoObfs, UDP {}+", n.port),
+                LinkKind::Faketcp => format!("FakeTCP, TCP {}+", n.port),
+                LinkKind::Awg => format!("AmneziaWG, UDP {}+", n.port),
             };
             audit(
                 &state,
@@ -2536,7 +2539,12 @@ async fn network_delete(
 
 #[derive(Deserialize)]
 struct LinksBody {
+    /// The network's id. Empty: the first network of `kind` (GRE when left out), else a new
+    /// one, as *Add server* over GRE does (the benchmark's "make a GRE link" asks this way).
+    #[serde(default)]
     network: String,
+    #[serde(default)]
+    kind: Option<String>,
     servers: Vec<String>,
     /// Hub and spoke: this server is linked to each of the others (a full mesh without it).
     hub: Option<String>,
@@ -2556,9 +2564,23 @@ async fn links_create(
         Ok(s) => s,
         Err(r) => return r,
     };
+    let network = if body.network.trim().is_empty() {
+        let Ok(kind) = asked_kind(body.kind.as_deref()) else {
+            return error(StatusCode::BAD_REQUEST, "bad_input");
+        };
+        match state
+            .hub
+            .network_for_join(None, kind.unwrap_or(LinkKind::Gre))
+        {
+            Ok(id) => id,
+            Err(e) => return net_error(e),
+        }
+    } else {
+        body.network.trim().to_owned()
+    };
     match crate::netops::create_links_as(
         &state.hub,
-        &body.network,
+        &network,
         body.servers,
         body.hub,
         body.ipv6,

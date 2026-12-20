@@ -237,6 +237,9 @@ const MIGRATIONS: &[&str] = &[
      );
      CREATE TABLE server_routes (server TEXT PRIMARY KEY, routes TEXT NOT NULL);
      ALTER TABLE joins ADD COLUMN routes TEXT NOT NULL DEFAULT '';",
+    // 23: the secret of a user-space link (NeoObfs, FakeTCP), which both its ends derive
+    // their keys from. Empty for the kernel's links.
+    "ALTER TABLE net_links ADD COLUMN secret TEXT NOT NULL DEFAULT '';",
 ];
 
 /// A shared handle to the database. SQLite calls are short, so one connection behind a

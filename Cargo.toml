@@ -1,6 +1,6 @@
 [package]
 name = "kariz"
-version = "2.9.0"
+version = "2.9.1"
 edition = "2021"
 rust-version = "1.80"
 description = "High-performance, resource-efficient tunnel core for server-to-server links, built to resist DPI."
@@ -29,6 +29,8 @@ path = "src/main.rs"
 anyhow = "1"
 base64 = "0.23"
 blake3 = "1.8"
+# WireGuard for the AmneziaWG link (`ulink`, kind `awg`): its handshake, keys and timers.
+boringtun = { version = "0.7", default-features = false }
 bytes = "1"
 clap = { version = "4.6", features = ["derive"] }
 getrandom = "0.4"

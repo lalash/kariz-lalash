@@ -55,6 +55,8 @@ struct Flow {
     /// This side's address in the flow: where the peer's packets arrive, and the source
     /// of the replies.
     local: Ipv4Addr,
+    /// The peer's latest timestamp, echoed when this socket sends timestamps.
+    peer_timestamp: u32,
 }
 
 /// A raw IPv4 socket bound to one local address (or every one, on the listening side)
@@ -70,6 +72,9 @@ pub(crate) struct RawSocket {
     _reserved: Socket,
     /// The host firewall rules this socket needs (see [`firewall`]); removed with it.
     _firewall: firewall::Rules,
+    /// Set by [`RawSocket::with_timestamps`]: every segment carries the timestamp option,
+    /// a millisecond clock from this start and a random offset.
+    timestamps: Option<(std::time::Instant, u32)>,
 }
 
 impl RawSocket {
@@ -165,7 +170,17 @@ impl RawSocket {
             flows: Mutex::new(HashMap::new()),
             _reserved: reserved,
             _firewall: firewall,
+            timestamps: None,
         })
+    }
+
+    /// Sends every segment with the timestamp option, as Linux does (a user-space FakeTCP
+    /// link: a TCP flow whose data segments have no options stands out to a classifier).
+    /// Paqet's transport leaves it off, so its segments keep their size.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn with_timestamps(mut self) -> Self {
+        self.timestamps = Some((std::time::Instant::now(), random_u32()));
+        self
     }
 
     fn flows(&self) -> std::sync::MutexGuard<'_, HashMap<SocketAddrV4, Flow>> {
@@ -183,13 +198,16 @@ impl RawSocket {
     /// Records that `peer` sent a segment ending at `end` to `local`: the acknowledgment
     /// and the source address of the next reply. A segment that arrived late (ending
     /// before the latest one) does not move the acknowledgment back.
-    fn heard(&self, peer: SocketAddrV4, end: u32, local: Ipv4Addr) {
+    fn heard(&self, peer: SocketAddrV4, end: u32, local: Ipv4Addr, timestamp: Option<u32>) {
         let mut flows = self.flows();
         if let Some(flow) = flows.get_mut(&peer) {
             if later(end, flow.acknowledgment) {
                 flow.acknowledgment = end;
             }
             flow.local = local;
+            if let Some(t) = timestamp {
+                flow.peer_timestamp = t;
+            }
         } else if flows.len() < MAX_FLOWS {
             flows.insert(
                 peer,
@@ -197,6 +215,7 @@ impl RawSocket {
                     sequence: random_u32(),
                     acknowledgment: end,
                     local,
+                    peer_timestamp: timestamp.unwrap_or(0),
                 },
             );
         }
@@ -204,7 +223,7 @@ impl RawSocket {
 
     /// The sequence and acknowledgment numbers of a segment of `length` bytes to `peer`
     /// and the address it goes from, and the flow's sequence number moved past it.
-    fn numbers(&self, peer: SocketAddrV4, length: usize) -> (u32, u32, Ipv4Addr) {
+    fn numbers(&self, peer: SocketAddrV4, length: usize) -> (u32, u32, Ipv4Addr, u32) {
         let mut flows = self.flows();
         if flows.len() >= MAX_FLOWS && !flows.contains_key(&peer) {
             flows.clear();
@@ -219,10 +238,11 @@ impl RawSocket {
             } else {
                 *self.local.ip()
             },
+            peer_timestamp: 0,
         });
         let sequence = flow.sequence;
         flow.sequence = sequence.wrapping_add(length as u32);
-        (sequence, flow.acknowledgment, flow.local)
+        (sequence, flow.acknowledgment, flow.local, flow.peer_timestamp)
     }
 
     pub(crate) fn local_addr(&self) -> SocketAddr {
@@ -246,6 +266,7 @@ impl RawSocket {
                 peer,
                 sequence,
                 local,
+                timestamp,
             }) = parse_payload(&buf[..length], *self.local.ip(), self.local.port())
                 .filter(|p| self.peer.map_or(true, |remote| remote == p.peer))
             else {
@@ -255,7 +276,7 @@ impl RawSocket {
                 }
                 continue;
             };
-            self.heard(peer, sequence.wrapping_add(length as u32), local);
+            self.heard(peer, sequence.wrapping_add(length as u32), local, timestamp);
             buf.copy_within(start..start + length, 0);
             return Ok((length, SocketAddr::V4(peer)));
         }
@@ -288,15 +309,57 @@ impl RawSocket {
         self.try_send_to_addr(payload, peer, scratch)
     }
 
+    /// Sends to `peer`, waiting while the socket's buffer is full (a user-space link moves
+    /// bulk traffic: a segment dropped here would be lost to the TCP inside it). A full
+    /// device queue (`ENOBUFS`) is waited out briefly too.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) async fn send_to(
+        &self,
+        payload: &[u8],
+        peer: SocketAddr,
+        scratch: &mut Vec<u8>,
+    ) -> io::Result<usize> {
+        let mut full = 0;
+        loop {
+            match self.try_send_to(payload, peer, scratch) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let mut ready = self.fd.writable().await?;
+                    ready.clear_ready();
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) && full < 8 => {
+                    full += 1;
+                    tokio::time::sleep(std::time::Duration::from_micros(200)).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
     fn try_send_to_addr(
         &self,
         payload: &[u8],
         peer: SocketAddrV4,
         scratch: &mut Vec<u8>,
     ) -> io::Result<usize> {
-        let (sequence, acknowledgment, from) = self.numbers(peer, payload.len());
+        let (sequence, acknowledgment, from, echo) = self.numbers(peer, payload.len());
         let source = SocketAddrV4::new(from, self.local.port());
-        packet::build_tcp_segment(source, peer, sequence, acknowledgment, payload, scratch)?;
+        match self.timestamps {
+            Some((start, offset)) => {
+                let now = offset.wrapping_add(start.elapsed().as_millis() as u32);
+                packet::build_tcp_segment_ts(
+                    source,
+                    peer,
+                    sequence,
+                    acknowledgment,
+                    (now, echo),
+                    payload,
+                    scratch,
+                )?
+            }
+            None => {
+                packet::build_tcp_segment(source, peer, sequence, acknowledgment, payload, scratch)?
+            }
+        }
         let address = libc::sockaddr_in {
             sin_family: libc::AF_INET as libc::sa_family_t,
             sin_port: 0,
@@ -468,6 +531,7 @@ struct Payload {
     sequence: u32,
     /// The address it was sent to.
     local: Ipv4Addr,
+    timestamp: Option<u32>,
 }
 
 /// The payload of a received IPv4 packet, if it is usable.
@@ -479,6 +543,7 @@ fn parse_payload(packet: &[u8], local_ip: Ipv4Addr, local_port: u16) -> Option<P
         peer: incoming.peer,
         sequence: incoming.sequence,
         local: incoming.local,
+        timestamp: incoming.timestamp,
     })
 }
 

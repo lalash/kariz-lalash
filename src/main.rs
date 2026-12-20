@@ -65,6 +65,12 @@ enum Command {
         /// The certificate file (`tunnel.tls.cert` of the listening side).
         cert: PathBuf,
     },
+    /// Run a private network link in user space (`obfs` or `faketcp`): the panel's agent
+    /// writes its config and starts it as `kariz-link@NAME`.
+    LinkRun {
+        /// The link's config (`/etc/kariz-panel/links/NAME.toml`).
+        config: PathBuf,
+    },
     /// Measure a running tunnel's speed and latency, through its own sessions. Run it
     /// on the entry side, in either mode, while the tunnel is up.
     Speedtest {
@@ -105,6 +111,7 @@ fn main() -> Result<()> {
             println!("{}", kariz::transport::tls::pin_of_file(&cert)?);
             Ok(())
         }
+        Command::LinkRun { config } => link_run(&config),
         Command::Speedtest {
             config,
             seconds,
@@ -352,6 +359,37 @@ fn run(config: Config) -> Result<()> {
             }
         }
     })
+}
+
+/// `kariz link-run`: one user-space private network link, until it fails or is stopped.
+fn link_run(path: &Path) -> Result<()> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let cfg: kariz::ulink::LinkConfig =
+        toml::from_str(&text).with_context(|| format!("invalid link config {}", path.display()))?;
+    cfg.check()?;
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .without_time()
+        .init();
+    #[cfg(target_os = "linux")]
+    {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        runtime.block_on(async move {
+            tokio::select! {
+                result = kariz::ulink::run(cfg) => result,
+                _ = shutdown_signal() => Ok(()),
+            }
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cfg;
+        bail!("a user-space link needs Linux")
+    }
 }
 
 async fn shutdown_signal() {

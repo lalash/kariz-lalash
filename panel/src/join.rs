@@ -180,6 +180,8 @@ mod tests {
             mtu: 1476,
             kind: Default::default(),
             port: 0,
+            secret: String::new(),
+            dial: false,
         }
     }
 

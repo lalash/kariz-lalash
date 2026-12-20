@@ -1312,7 +1312,10 @@ cert_hook() {
                 rm -f "$ACME_STOPPED"
             fi
             ;;
-        deploy) systemctl kill -s HUP kariz-panel 2>/dev/null || true ;;
+        # The panel's main process only: a certificate the panel asked for is being got by
+        # this script, which runs in the panel's own cgroup, and a HUP to all of it ended the
+        # script before it printed where the certificate is (the page said it failed).
+        deploy) systemctl kill --kill-who=main -s HUP kariz-panel 2>/dev/null || true ;;
         *) die "cert-hook: pre | post | deploy" ;;
     esac
 }

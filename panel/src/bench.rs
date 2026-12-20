@@ -383,6 +383,14 @@ pub struct Ask {
     /// lets TLS through by its name, or stops it, shows.
     #[serde(default)]
     pub sni: Option<String>,
+    /// Only these transports (`tcpmux`, `ws`, `wss`, `quic`, `kcp`, `paqet`, and `gre` for
+    /// the kernel forward); none: all of them.
+    #[serde(default)]
+    pub transports: Vec<String>,
+    /// Only these paths: `public` (IPv4), `ipv6`, or the private links of a kind (`gre`,
+    /// `ipip`, `fou`, `vxlan`, `obfs`, `faketcp`); none: all of them.
+    #[serde(default)]
+    pub paths: Vec<String>,
     /// Where to dial a server instead of its address, over IPv4 and over IPv6 (the tests,
     /// on one machine: a loopback address is never a server's address). Not read from a
     /// request.
@@ -438,6 +446,9 @@ fn candidates(
         LinkKind::Gre,
         LinkKind::Ipip,
         LinkKind::Fou,
+        LinkKind::Obfs,
+        LinkKind::Faketcp,
+        LinkKind::Awg,
         LinkKind::Vxlan,
     ]
     .into_iter()
@@ -492,6 +503,12 @@ fn candidates(
                        host: String,
                        network: Option<String>,
                        sni: Option<String>| {
+            // What the page asked to leave out is not tried at all.
+            if (!ask.transports.is_empty() && !ask.transports.iter().any(|t| t == transport))
+                || (!ask.paths.is_empty() && !ask.paths.iter().any(|p| p == path))
+            {
+                return;
+            }
             let mut key = format!("{mode}:{path}:{transport}");
             if sni.is_some() {
                 key.push_str(":sni");
@@ -568,11 +585,14 @@ fn candidates(
             }
         }
     }
+    if out.is_empty() {
+        bail!("nothing_to_test");
+    }
     Ok((out, ipv6))
 }
 
 /// Starts a run; its id comes back at once, and [`Runs::get`] follows it. Errors: `bad_input`,
-/// `same_server`, `offline:ID`, `busy`.
+/// `same_server`, `offline:ID`, `busy`, `nothing_to_test` (the choice left no candidate).
 pub fn start(hub: &Arc<Hub>, ask: Ask) -> Result<String> {
     if ask.entry == ask.exit {
         bail!("same_server");
@@ -1082,6 +1102,8 @@ mod tests {
             port: 0,
             modes: vec!["direct".into()],
             sni: None,
+            transports: Vec::new(),
+            paths: Vec::new(),
             hosts: HashMap::from([(b.clone(), "192.0.2.2".to_owned())]),
             hosts6: HashMap::new(),
             seconds: 0,
@@ -1137,6 +1159,48 @@ mod tests {
         assert!(!c.iter().any(|c| c.transport == "gre"));
         assert_eq!(wire_transport("gre"), "tcpmux");
         assert_eq!(wire_transport("kcp"), "kcp");
+
+        // What the page chose, and nothing else: here the kernel tunnel over GRE alone.
+        let only = Ask {
+            transports: vec!["gre".into()],
+            paths: vec!["gre".into()],
+            ..ask.clone()
+        };
+        let (c, _) = candidates(&hub, &[], &only).unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!((c[0].path.as_str(), c[0].transport.as_str()), ("gre", "gre"));
+        let public_tcp = Ask {
+            transports: vec!["tcpmux".into()],
+            paths: vec!["public".into()],
+            ..ask.clone()
+        };
+        let (c, _) = candidates(&hub, &[], &public_tcp).unwrap();
+        assert!(c.iter().all(|c| c.path == "public" && c.transport == "tcpmux"));
+        let nothing = Ask {
+            paths: vec!["faketcp".into()],
+            ..ask.clone()
+        };
+        assert_eq!(
+            candidates(&hub, &[], &nothing).unwrap_err().to_string(),
+            "nothing_to_test"
+        );
+
+        // A user-space link is a path like the kernel's, with the kernel tunnel over it.
+        let obfs = hub
+            .networks
+            .create_network_of("o", "10.79.0.0/24", LinkKind::Obfs, 0, &[])
+            .unwrap();
+        hub.networks
+            .create_links(&obfs.id, &[(a.clone(), b.clone())], &Default::default())
+            .unwrap();
+        let on_obfs = Ask {
+            paths: vec!["obfs".into()],
+            ..ask.clone()
+        };
+        let (c, _) = candidates(&hub, &[], &on_obfs).unwrap();
+        assert_eq!(c.len(), 4, "tcpmux, kcp, quic and the kernel tunnel");
+        assert!(c.iter().all(|c| c.host == "10.79.0.2"));
+        assert!(c.iter().any(|c| c.transport == "gre"));
     }
 
     #[test]

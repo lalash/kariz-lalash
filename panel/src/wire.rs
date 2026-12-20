@@ -209,6 +209,13 @@ pub struct NetSpec {
     pub kind: LinkKind,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub port: u16,
+    /// A user-space link's secret (64 hex digits; the keys of both directions come from
+    /// it), and whether this end dials the other (FakeTCP) and is side 0 of the keys. Left
+    /// out for the kernel's links.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub secret: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dial: bool,
 }
 
 fn is_zero(port: &u16) -> bool {
@@ -231,6 +238,16 @@ pub enum LinkKind {
     /// IP protocols 47 and 4 but carries UDP. No key, like IPIP: one IPIP or FOU link
     /// between two servers at most. IPv4 only.
     Fou,
+    /// A user-space link (`kariz link-run`, `kariz::ulink`): IP packets sealed in UDP
+    /// datagrams that carry no fixed bytes (NeoObfs), between the link's `port` on both
+    /// servers. For a path that recognises or drops the kernel's tunnels. IPv4 only.
+    Obfs,
+    /// A user-space link: sealed packets as TLS records in TCP segments built by hand, to
+    /// the listening end's `port`; for a path where UDP is cut and TCP passes. IPv4 only.
+    Faketcp,
+    /// A user-space link: WireGuard disguised as AmneziaWG does (junk packets, padding,
+    /// header ranges), between the link's `port` on both servers. IPv4 only.
+    Awg,
 }
 
 impl LinkKind {
@@ -241,7 +258,16 @@ impl LinkKind {
     /// Whether its links carry IP packets (not Ethernet frames), so the kernel forward
     /// transport (`gre`) can run over them.
     pub fn routed(self) -> bool {
-        matches!(self, Self::Gre | Self::Ipip | Self::Fou)
+        matches!(
+            self,
+            Self::Gre | Self::Ipip | Self::Fou | Self::Obfs | Self::Faketcp | Self::Awg
+        )
+    }
+
+    /// Whether its links are a program of their own (`kariz-link@NAME`), not a kernel
+    /// interface: each link has a port and a secret of its own.
+    pub fn userspace(self) -> bool {
+        matches!(self, Self::Obfs | Self::Faketcp | Self::Awg)
     }
 
     /// Whether a link of this kind may run between the servers' IPv6 addresses.
@@ -249,9 +275,10 @@ impl LinkKind {
         matches!(self, Self::Gre | Self::Vxlan)
     }
 
-    /// Whether its links take a UDP port (VXLAN's, FOU's).
+    /// Whether its links take a port (VXLAN's, FOU's and NeoObfs's UDP port, FakeTCP's
+    /// TCP port).
     pub fn has_port(self) -> bool {
-        matches!(self, Self::Vxlan | Self::Fou)
+        matches!(self, Self::Vxlan | Self::Fou | Self::Obfs | Self::Faketcp | Self::Awg)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -260,6 +287,9 @@ impl LinkKind {
             Self::Vxlan => "vxlan",
             Self::Ipip => "ipip",
             Self::Fou => "fou",
+            Self::Obfs => "obfs",
+            Self::Faketcp => "faketcp",
+            Self::Awg => "awg",
         }
     }
 
@@ -269,6 +299,9 @@ impl LinkKind {
             "vxlan" => Some(Self::Vxlan),
             "ipip" => Some(Self::Ipip),
             "fou" => Some(Self::Fou),
+            "obfs" => Some(Self::Obfs),
+            "faketcp" => Some(Self::Faketcp),
+            "awg" => Some(Self::Awg),
             _ => None,
         }
     }
@@ -315,6 +348,12 @@ pub struct NetStatus {
     pub fou: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fou_reason: Option<String>,
+    /// This server can run user-space links (NeoObfs, FakeTCP): `/dev/net/tun` and a core
+    /// with `kariz link-run`. An agent older than these kinds does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ulink: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ulink_reason: Option<String>,
     #[serde(default)]
     pub links: Vec<NetIface>,
 }

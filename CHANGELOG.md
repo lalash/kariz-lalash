@@ -1,5 +1,38 @@
 # Changelog
 
+## 2.9.1 - 2026-12-20
+
+Three private-link kinds that hide (NeoObfs, FakeTCP, AmneziaWG), a choice of what the benchmark
+tries, and the days left on each domain's certificate. Update the panel, then the agents: a link of
+the new kinds needs Kariz 2.9.1 on both of its servers.
+
+- **Two private-link kinds that hide.** A network can now be **NeoObfs** (IP packets in sealed UDP
+  datagrams that carry no fixed bytes) or **FakeTCP** (the same as TLS records in one hand-built TCP
+  connection), for paths that filter or recognise GRE, IPIP and FOU. Kariz runs each link itself
+  (`kariz link-run`, as `kariz-link@NAME`); both are encrypted with a secret per link, and the
+  kernel tunnel and every transport run over them. Ported from NeoTunnel's NeoObfs and C-Tunnel's
+  `faketcp` (see NOTICE). Between the test servers, the originals moved 580 and 694 Mbit/s where
+  plain TCP got 193.
+- **AmneziaWG links.** A third kind that hides: WireGuard (BoringTun) disguised as AmneziaWG does,
+  with junk packets before each handshake, random padding before every message and its message
+  types in secret ranges, for paths that recognise and block WireGuard. Its keys and settings all
+  come from the link's secret. The disguise is the one BackPack configures (see NOTICE). The
+  original moved 479 and 189 Mbit/s between the test servers.
+- **A domain's certificate shows how long it has left.** The Domains card (Settings) shows until
+  when each domain's certificate is valid and the days left, amber from 14 days and red once it
+  has ended, with *Renew now* beside it (a certificate not due yet is kept).
+- **Fixed: a new domain certificate was reported as failed.** The hook that tells the panel to
+  load a new certificate signalled the panel's whole service, the script getting the certificate
+  included, so the first request for a domain said it failed though the certificate was there
+  (asking again worked). It now signals the panel alone.
+- **Choose what the benchmark tries.** *What to test* above the benchmark: the directions, the
+  transports by group (over TCP, over UDP, raw packets, the kernel forward) and the paths (IPv4,
+  IPv6, each kind of private link), with quick choices (direct only, private links only, the kernel
+  tunnel only). The choice is kept in the browser.
+- **The benchmark offers a GRE link.** Two servers without a private network link between them
+  had no kernel tunnel (GRE) in the benchmark, and nothing said why. Now it says so, with a button
+  that links them over GRE (in the first GRE network, or a new `kariz`) and runs the benchmark again.
+
 ## 2.9.0 - 2026-12-18
 
 The first release of kariz-lalash, a fork of Kariz: kernel tunnels, a network boost, and
