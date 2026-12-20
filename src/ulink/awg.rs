@@ -187,7 +187,12 @@ impl Default for Rng {
 /// Both ends' WireGuard keys and the preshared key, from the link's secret: `side` 0 is
 /// the dialing end.
 pub fn keys(secret: &[u8], side: u8) -> (StaticSecret, PublicKey, [u8; 32]) {
-    let private = |s: u8| StaticSecret::from(blake3::derive_key(&format!("kariz ulink v1 awg key {s}"), secret));
+    let private = |s: u8| {
+        StaticSecret::from(blake3::derive_key(
+            &format!("kariz ulink v1 awg key {s}"),
+            secret,
+        ))
+    };
     let mine = private(side & 1);
     let theirs = PublicKey::from(&private(1 - (side & 1)));
     let psk = blake3::derive_key("kariz ulink v1 awg psk", secret);
@@ -240,7 +245,14 @@ mod engine {
         let (mine, theirs, psk) = keys(&secret, u8::from(!cfg.dial));
         let mut index = [0u8; 4];
         let _ = getrandom::fill(&mut index);
-        let tunn = Tunn::new(mine, theirs, Some(psk), Some(10), u32::from_le_bytes(index) >> 8, None);
+        let tunn = Tunn::new(
+            mine,
+            theirs,
+            Some(psk),
+            Some(10),
+            u32::from_le_bytes(index) >> 8,
+            None,
+        );
         let peer = SocketAddr::from((cfg.remote, cfg.port));
         let shared = Arc::new(Shared {
             tunn: Mutex::new(tunn),
@@ -253,7 +265,12 @@ mod engine {
         // The dialing end starts the handshake at once, so the link is up before traffic.
         if cfg.dial {
             let mut dst = vec![0u8; 256];
-            let msg = match shared.tunn.lock().unwrap().format_handshake_initiation(&mut dst, false) {
+            let msg = match shared
+                .tunn
+                .lock()
+                .unwrap()
+                .format_handshake_initiation(&mut dst, false)
+            {
                 TunnResult::WriteToNetwork(m) => Some(m.to_vec()),
                 _ => None,
             };
@@ -280,7 +297,11 @@ mod engine {
         let mut dst = vec![0u8; 65536 + 64];
         let mut out = Vec::with_capacity(65536 + 128);
         loop {
-            let n = s.tun.read(&mut buf).await.context("reading the interface")?;
+            let n = s
+                .tun
+                .read(&mut buf)
+                .await
+                .context("reading the interface")?;
             if n == 0 {
                 continue;
             }
@@ -409,7 +430,11 @@ mod tests {
             o.wrap(&msg, &mut out, &rng);
             let pad = usize::from(o.s[usize::from(typ) - 1]);
             assert_eq!(out.len(), pad + size);
-            assert_ne!(&out[pad..pad + 4], &[typ, 0, 0, 0], "no WireGuard type on the wire");
+            assert_ne!(
+                &out[pad..pad + 4],
+                &[typ, 0, 0, 0],
+                "no WireGuard type on the wire"
+            );
             let back = o.unwrap(&mut out).expect("its own message");
             assert_eq!(back, &msg[..]);
         }
@@ -441,7 +466,8 @@ mod tests {
         let mut dst2 = vec![0u8; 2048];
         let mut wire = Vec::new();
         // a -> b: initiation
-        let TunnResult::WriteToNetwork(init) = a.format_handshake_initiation(&mut dst, false) else {
+        let TunnResult::WriteToNetwork(init) = a.format_handshake_initiation(&mut dst, false)
+        else {
             panic!("no initiation")
         };
         o.wrap(init, &mut wire, &rng);
@@ -455,7 +481,10 @@ mod tests {
         // a completes the handshake (and sends a keepalive)
         let keepalive = match a.decapsulate(None, &msg, &mut dst) {
             TunnResult::WriteToNetwork(k) => k.to_vec(),
-            other => panic!("expected the keepalive, got {}", matches!(other, TunnResult::Done)),
+            other => panic!(
+                "expected the keepalive, got {}",
+                matches!(other, TunnResult::Done)
+            ),
         };
         o.wrap(&keepalive, &mut wire, &rng);
         let msg = o.unwrap(&mut wire).unwrap().to_vec();

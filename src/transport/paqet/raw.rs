@@ -157,7 +157,9 @@ impl RawSocket {
             raw.connect(&SockAddr::from(SocketAddr::from((*peer.ip(), 0))))?;
         }
         attach_port_filter(&raw, local.port(), peer.map(|p| *p.ip()))?;
-        let fd = AsyncFd::new(raw)?;
+        // SAFETY: the `AsyncFd` owns the socket, so its descriptor stays open and the same
+        // until the `AsyncFd` is dropped.
+        let fd = unsafe { AsyncFd::register(raw) }?;
         let firewall = match peer {
             Some(peer) => firewall::Rules::dialer(ip, peer),
             None => firewall::Rules::listener(local),
@@ -242,7 +244,12 @@ impl RawSocket {
         });
         let sequence = flow.sequence;
         flow.sequence = sequence.wrapping_add(length as u32);
-        (sequence, flow.acknowledgment, flow.local, flow.peer_timestamp)
+        (
+            sequence,
+            flow.acknowledgment,
+            flow.local,
+            flow.peer_timestamp,
+        )
     }
 
     pub(crate) fn local_addr(&self) -> SocketAddr {

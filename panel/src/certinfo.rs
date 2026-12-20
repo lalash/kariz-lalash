@@ -20,7 +20,10 @@ pub fn validity(pem: &str) -> Option<Validity> {
     const END: &str = "-----END CERTIFICATE-----";
     let start = pem.find(BEGIN)? + BEGIN.len();
     let end = start + pem[start..].find(END)?;
-    let b64: String = pem[start..end].chars().filter(|c| !c.is_whitespace()).collect();
+    let b64: String = pem[start..end]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     let der = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
     validity_der(&der)
 }
@@ -128,7 +131,14 @@ mod tests {
         assert_eq!(v.not_before, 1_797_552_000, "2026-12-18 00:00 UTC");
         assert_eq!(v.not_after, 1_805_328_000, "2027-03-18 00:00 UTC");
         // a chain: the first certificate is the one read
-        let chain = format!("{pem}{}", rcgen::CertificateParams::new(vec!["x".into()]).unwrap().self_signed(&key).unwrap().pem());
+        let chain = format!(
+            "{pem}{}",
+            rcgen::CertificateParams::new(vec!["x".into()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap()
+                .pem()
+        );
         assert_eq!(validity(&chain), Some(v));
     }
 
@@ -145,13 +155,20 @@ mod tests {
     #[test]
     fn anything_else_is_none() {
         assert_eq!(validity(""), None);
-        assert_eq!(validity("-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----"), None);
+        assert_eq!(
+            validity("-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----"),
+            None
+        );
         assert_eq!(
             validity("-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----"),
             None,
             "an empty sequence"
         );
-        assert_eq!(element(&[0x30, 0x85, 0, 0, 0, 0, 1]), None, "a length of 5 bytes");
+        assert_eq!(
+            element(&[0x30, 0x85, 0, 0, 0, 0, 1]),
+            None,
+            "a length of 5 bytes"
+        );
         assert_eq!(element(&[0x30, 0x05, 1]), None, "shorter than it says");
     }
 }

@@ -278,7 +278,10 @@ impl LinkKind {
     /// Whether its links take a port (VXLAN's, FOU's and NeoObfs's UDP port, FakeTCP's
     /// TCP port).
     pub fn has_port(self) -> bool {
-        matches!(self, Self::Vxlan | Self::Fou | Self::Obfs | Self::Faketcp | Self::Awg)
+        matches!(
+            self,
+            Self::Vxlan | Self::Fou | Self::Obfs | Self::Faketcp | Self::Awg
+        )
     }
 
     pub fn as_str(self) -> &'static str {

@@ -847,10 +847,12 @@ mod tests {
         assert_eq!(ab[0].secret.len(), 64);
         assert_ne!(ab[0].secret, ac[0].secret);
         // read back as made, and never in what the page is sent
+        // (found by id: the two were made in the same second, so their order is the ids')
         let back = n.links(Some(&obfs.id)).unwrap();
-        assert_eq!(back[0].port, ab[0].port);
-        assert_eq!(back[0].secret, ab[0].secret);
-        assert!(!serde_json::to_string(&back[0]).unwrap().contains(&ab[0].secret));
+        let back = back.iter().find(|l| l.id == ab[0].id).unwrap();
+        assert_eq!(back.port, ab[0].port);
+        assert_eq!(back.secret, ab[0].secret);
+        assert!(!serde_json::to_string(back).unwrap().contains(&ab[0].secret));
         let t = n
             .create_links(&ft.id, &[("b".into(), "c".into())], &Routes::new())
             .unwrap();

@@ -60,8 +60,9 @@ struct Entry {
 }
 
 enum Source {
-    /// Direct mode: dial the exit side for every user connection.
-    Direct(Dialer),
+    /// Direct mode: dial the exit side for every user connection. Boxed: a transport
+    /// dialer is several times the size of the other variants.
+    Direct(Box<Dialer>),
     /// Reverse mode: take an idle channel the exit side opened in advance.
     Reverse(Mutex<mpsc::Receiver<Link>>),
     /// Mux, either mode: open a stream on one of the sessions to the exit side.
@@ -143,7 +144,7 @@ pub async fn run(config: Config) -> Result<()> {
                         sleep(PROBE_EVERY).await;
                     }
                 });
-                Source::Direct(Dialer::new(&transport, remote, &tuning)?)
+                Source::Direct(Box::new(Dialer::new(&transport, remote, &tuning)?))
             }
             Mode::Reverse => {
                 let addr = config.tunnel.listen.as_deref().expect("validated");

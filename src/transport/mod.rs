@@ -6,6 +6,8 @@
 //! variants. `tcpmux` is the `tcp` transport with mux on top, so it has no variant;
 //! `ws` and `wss` share the WebSocket code and differ only in the TLS layer.
 
+// Used by the `icmp` transport, which runs on KCP: a build without `kcp` has it unused.
+#[cfg_attr(not(feature = "kcp"), allow(dead_code))]
 pub mod icmp;
 #[cfg(feature = "kcp")]
 pub mod kcp;

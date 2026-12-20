@@ -54,7 +54,9 @@ impl Tun {
             ));
         }
         Ok(Self {
-            fd: AsyncFd::new(fd)?,
+            // SAFETY: the `AsyncFd` owns the `OwnedFd`, so the descriptor stays open and the
+            // same until the `AsyncFd` is dropped.
+            fd: unsafe { AsyncFd::register(fd) }?,
         })
     }
 
@@ -64,9 +66,7 @@ impl Tun {
             let mut ready = self.fd.readable().await?;
             let got = ready.try_io(|fd| {
                 // SAFETY: `buf` is valid for `buf.len()` bytes.
-                let n = unsafe {
-                    libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
-                };
+                let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
                 if n < 0 {
                     Err(io::Error::last_os_error())
                 } else {

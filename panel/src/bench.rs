@@ -1168,14 +1168,19 @@ mod tests {
         };
         let (c, _) = candidates(&hub, &[], &only).unwrap();
         assert_eq!(c.len(), 1);
-        assert_eq!((c[0].path.as_str(), c[0].transport.as_str()), ("gre", "gre"));
+        assert_eq!(
+            (c[0].path.as_str(), c[0].transport.as_str()),
+            ("gre", "gre")
+        );
         let public_tcp = Ask {
             transports: vec!["tcpmux".into()],
             paths: vec!["public".into()],
             ..ask.clone()
         };
         let (c, _) = candidates(&hub, &[], &public_tcp).unwrap();
-        assert!(c.iter().all(|c| c.path == "public" && c.transport == "tcpmux"));
+        assert!(c
+            .iter()
+            .all(|c| c.path == "public" && c.transport == "tcpmux"));
         let nothing = Ask {
             paths: vec!["faketcp".into()],
             ..ask.clone()

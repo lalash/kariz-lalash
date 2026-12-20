@@ -341,7 +341,10 @@ pub fn commands(spec: &NetSpec) -> Result<Vec<Vec<String>>> {
             spec.port.to_string(),
         ],
         (LinkKind::Obfs | LinkKind::Faketcp | LinkKind::Awg, _) => {
-            bail!("a user-space link is run by kariz-link@{}, not made with ip", spec.name)
+            bail!(
+                "a user-space link is run by kariz-link@{}, not made with ip",
+                spec.name
+            )
         }
         (LinkKind::Vxlan, _) => vec![
             s("link"),
@@ -485,10 +488,10 @@ impl Net {
 
     /// Where the user-space links' configs are: `links/` beside the saved list.
     fn links_dir(&self) -> PathBuf {
-        self.state
-            .as_ref()
-            .and_then(|p| p.parent())
-            .map_or_else(|| PathBuf::from("/etc/kariz-panel/links"), |d| d.join("links"))
+        self.state.as_ref().and_then(|p| p.parent()).map_or_else(
+            || PathBuf::from("/etc/kariz-panel/links"),
+            |d| d.join("links"),
+        )
     }
 
     async fn systemctl(&self, args: &[&str]) -> Result<()> {
@@ -1120,7 +1123,10 @@ impl Net {
             .await;
         // A user-space link needs a TUN device and a core that runs one.
         let (ulink, ulink_reason) = if !std::path::Path::new("/dev/net/tun").exists() {
-            (false, Some("no /dev/net/tun (the tun module, or a container without it)".to_owned()))
+            (
+                false,
+                Some("no /dev/net/tun (the tun module, or a container without it)".to_owned()),
+            )
         } else {
             match self
                 .exec
@@ -1128,7 +1134,12 @@ impl Net {
                 .await
             {
                 Ok((true, _)) => (true, None),
-                _ => (false, Some(format!("{KARIZ_CORE} has no link-run: update Kariz on this server"))),
+                _ => (
+                    false,
+                    Some(format!(
+                        "{KARIZ_CORE} has no link-run: update Kariz on this server"
+                    )),
+                ),
             }
         };
         let links = self
@@ -1723,19 +1734,45 @@ mod tests {
     #[test]
     fn a_user_space_link_is_checked_and_never_made_with_ip() {
         assert!(validate(&obfs()).is_ok());
-        assert!(validate(&NetSpec { secret: "xy".repeat(32), ..obfs() }).is_err());
-        assert!(validate(&NetSpec { secret: String::new(), ..obfs() }).is_err());
+        assert!(validate(&NetSpec {
+            secret: "xy".repeat(32),
+            ..obfs()
+        })
+        .is_err());
+        assert!(validate(&NetSpec {
+            secret: String::new(),
+            ..obfs()
+        })
+        .is_err());
         assert!(validate(&NetSpec { port: 0, ..obfs() }).is_err());
-        assert!(validate(&NetSpec { mtu: OBFS_MTU + 1, ..obfs() }).is_err());
+        assert!(validate(&NetSpec {
+            mtu: OBFS_MTU + 1,
+            ..obfs()
+        })
+        .is_err());
         assert!(
-            validate(&NetSpec { secret: "5a".repeat(32), ..spec() }).is_err(),
+            validate(&NetSpec {
+                secret: "5a".repeat(32),
+                ..spec()
+            })
+            .is_err(),
             "a GRE link has no secret"
         );
         assert!(commands(&obfs()).is_err());
-        assert!(FAKETCP_MTU < OBFS_MTU && OBFS_MTU < FOU_MTU);
-        assert!(AWG_MTU < OBFS_MTU);
-        assert!(validate(&NetSpec { kind: LinkKind::Awg, mtu: AWG_MTU, ..obfs() }).is_ok());
-        assert!(validate(&NetSpec { kind: LinkKind::Awg, mtu: AWG_MTU + 1, ..obfs() }).is_err());
+        // checked when it is compiled: the MTUs follow the carriers' overheads
+        const { assert!(FAKETCP_MTU < OBFS_MTU && OBFS_MTU < FOU_MTU && AWG_MTU < OBFS_MTU) };
+        assert!(validate(&NetSpec {
+            kind: LinkKind::Awg,
+            mtu: AWG_MTU,
+            ..obfs()
+        })
+        .is_ok());
+        assert!(validate(&NetSpec {
+            kind: LinkKind::Awg,
+            mtu: AWG_MTU + 1,
+            ..obfs()
+        })
+        .is_err());
     }
 
     #[tokio::test]
@@ -1767,7 +1804,10 @@ mod tests {
             assert_eq!(mode & 0o077, 0, "the config holds the secret");
         }
         let unit = std::fs::read_to_string(units.join("kariz-link@.service")).unwrap();
-        assert!(unit.contains(&format!("{KARIZ_CORE} link-run {}/%i.toml", dir.path().join("links").display())));
+        assert!(unit.contains(&format!(
+            "{KARIZ_CORE} link-run {}/%i.toml",
+            dir.path().join("links").display()
+        )));
         let ran = calls(&fake);
         assert_eq!(
             ran,
@@ -1777,7 +1817,10 @@ mod tests {
                 "systemctl restart kariz-link@kz-a1b2c",
             ]
         );
-        assert!(!ran.iter().any(|c| c.starts_with("ip ")), "no kernel interface");
+        assert!(
+            !ran.iter().any(|c| c.starts_with("ip ")),
+            "no kernel interface"
+        );
         // taken down: the unit stops and the config (with its secret) goes
         let fake2 = Arc::new(Fake::default());
         Net::with_exec(Some(file), fake2.clone())
@@ -1785,7 +1828,10 @@ mod tests {
             .down("kz-a1b2c")
             .await
             .unwrap();
-        assert_eq!(calls(&fake2), vec!["systemctl disable --now kariz-link@kz-a1b2c"]);
+        assert_eq!(
+            calls(&fake2),
+            vec!["systemctl disable --now kariz-link@kz-a1b2c"]
+        );
         assert!(!config.exists());
     }
 

@@ -226,7 +226,9 @@ impl IcmpSocket {
             guard::ReplyGuard::none()
         };
         Ok(Self {
-            fd: AsyncFd::new(raw)?,
+            // SAFETY: the `AsyncFd` owns the socket, so its descriptor stays open and the
+            // same until the `AsyncFd` is dropped.
+            fd: unsafe { AsyncFd::register(raw) }?,
             local,
             dialer,
             id,

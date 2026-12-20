@@ -54,7 +54,15 @@ pub fn build_tcp_segment(
     payload: &[u8],
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
-    build_segment(source, destination, sequence, acknowledgment, None, payload, out)
+    build_segment(
+        source,
+        destination,
+        sequence,
+        acknowledgment,
+        None,
+        payload,
+        out,
+    )
 }
 
 /// [`build_tcp_segment`] with the timestamp option (`TSval`, `TSecr`), as Linux sends.
@@ -67,7 +75,15 @@ pub fn build_tcp_segment_ts(
     payload: &[u8],
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
-    build_segment(source, destination, sequence, acknowledgment, Some(timestamps), payload, out)
+    build_segment(
+        source,
+        destination,
+        sequence,
+        acknowledgment,
+        Some(timestamps),
+        payload,
+        out,
+    )
 }
 
 fn build_segment(
@@ -79,7 +95,11 @@ fn build_segment(
     payload: &[u8],
     out: &mut Vec<u8>,
 ) -> io::Result<()> {
-    let options = if timestamps.is_some() { TCP_TIMESTAMPS } else { 0 };
+    let options = if timestamps.is_some() {
+        TCP_TIMESTAMPS
+    } else {
+        0
+    };
     let length = TCP_HEADER + options + payload.len();
     u16::try_from(length).map_err(|_| {
         io::Error::new(
@@ -296,8 +316,15 @@ mod tests {
         let packet = ipv4(&out);
         let plain = parse_ipv4_tcp(&packet, *destination().ip(), destination().port()).unwrap();
         assert_eq!(plain.timestamp, None);
-        assert_eq!(timestamp_of(&[8, 3, 0]), None, "a broken option is no timestamp");
-        assert_eq!(timestamp_of(&[1, 1, 8, 10, 0, 0, 0, 5, 0, 0, 0, 0]), Some(5));
+        assert_eq!(
+            timestamp_of(&[8, 3, 0]),
+            None,
+            "a broken option is no timestamp"
+        );
+        assert_eq!(
+            timestamp_of(&[1, 1, 8, 10, 0, 0, 0, 5, 0, 0, 0, 0]),
+            Some(5)
+        );
     }
 
     #[test]

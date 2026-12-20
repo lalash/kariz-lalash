@@ -121,7 +121,11 @@ impl LinkConfig {
         }
         let secret = (0..self.secret.len())
             .step_by(2)
-            .map(|i| self.secret.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok()))
+            .map(|i| {
+                self.secret
+                    .get(i..i + 2)
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+            })
             .collect::<Option<Vec<u8>>>();
         match secret {
             Some(s) if s.len() == 32 => Ok(s),
@@ -160,7 +164,6 @@ mod engine {
 
     impl Carrier {
         async fn open(cfg: &LinkConfig) -> Result<Self> {
-            let remote = SocketAddr::V4(SocketAddrV4::new(cfg.remote, cfg.port));
             match cfg.kind {
                 Kind::Obfs | Kind::Awg => {
                     let s = socket2::Socket::new(
@@ -179,10 +182,15 @@ mod engine {
                 #[cfg(feature = "kcp")]
                 Kind::Faketcp => {
                     use crate::transport::paqet::raw::RawSocket;
+                    let remote = SocketAddr::V4(SocketAddrV4::new(cfg.remote, cfg.port));
                     let raw = if cfg.dial {
                         RawSocket::dial(remote, SOCKET_BUFFER, None)?
                     } else {
-                        RawSocket::listen(SocketAddr::from(([0, 0, 0, 0], cfg.port)), SOCKET_BUFFER, None)?
+                        RawSocket::listen(
+                            SocketAddr::from(([0, 0, 0, 0], cfg.port)),
+                            SOCKET_BUFFER,
+                            None,
+                        )?
                     };
                     Ok(Self::Raw(raw.with_timestamps()))
                 }
@@ -199,6 +207,8 @@ mod engine {
             }
         }
 
+        // `scratch` is the raw socket's, which a build without `kcp` does not have.
+        #[cfg_attr(not(feature = "kcp"), allow(unused_variables, clippy::ptr_arg))]
         async fn send(&self, data: &[u8], to: SocketAddr, scratch: &mut Vec<u8>) -> io::Result<()> {
             match self {
                 Self::Udp(s) => s.send_to(data, to).await.map(|_| ()),
@@ -260,8 +270,12 @@ mod engine {
         let (sealer, opener) = codec::pair(&secret, cfg.kind.label(), u8::from(!cfg.dial), PADDING);
         let carrier = Carrier::open(&cfg).await?;
         if cfg.kind == Kind::Awg {
-            let Carrier::Udp(socket) = carrier else {
-                anyhow::bail!("an AmneziaWG link runs over UDP");
+            // One arm is all there is in a build without `kcp` (no raw socket).
+            #[cfg_attr(not(feature = "kcp"), allow(clippy::infallible_destructuring_match))]
+            let socket = match carrier {
+                Carrier::Udp(socket) => socket,
+                #[cfg(feature = "kcp")]
+                Carrier::Raw(_) => anyhow::bail!("an AmneziaWG link runs over UDP"),
             };
             tracing::info!(link = %cfg.name, kind = "awg", remote = %cfg.remote, port = cfg.port, "the link is up");
             return super::awg::run(cfg, secret, tun, socket).await;
@@ -313,7 +327,15 @@ mod engine {
         };
         let address = format!("{}/{}", cfg.address, cfg.prefix);
         ip(&["addr", "replace", &address, "dev", &cfg.name])?;
-        ip(&["link", "set", "dev", &cfg.name, "mtu", &cfg.mtu.to_string(), "up"])
+        ip(&[
+            "link",
+            "set",
+            "dev",
+            &cfg.name,
+            "mtu",
+            &cfg.mtu.to_string(),
+            "up",
+        ])
     }
 
     async fn outbound(s: Arc<Shared>) -> Result<()> {
@@ -321,7 +343,11 @@ mod engine {
         let mut out = Vec::with_capacity(65536 + 128);
         let mut scratch = Vec::with_capacity(65536 + 64);
         loop {
-            let n = s.tun.read(&mut buf).await.context("reading the interface")?;
+            let n = s
+                .tun
+                .read(&mut buf)
+                .await
+                .context("reading the interface")?;
             if n == 0 {
                 continue;
             }
@@ -332,7 +358,11 @@ mod engine {
     async fn inbound(s: Arc<Shared>, mut opener: Opener) -> Result<()> {
         let mut buf = vec![0u8; 65536];
         loop {
-            let (n, from) = s.carrier.recv(&mut buf).await.context("reading the carrier")?;
+            let (n, from) = s
+                .carrier
+                .recv(&mut buf)
+                .await
+                .context("reading the carrier")?;
             let datagram = if s.framed() {
                 if n < TLS_HEADER
                     || buf[..3] != [23, 3, 3]

@@ -192,7 +192,9 @@ pub fn firewall_block_of(rules: &str, what: Carried) -> Option<String> {
                 // the link. Connection state is read: both ends ping each other, so the
                 // other end's packets are traffic the kernel tracks, and an ESTABLISHED
                 // rule lets them in. `udp` is the module a port rule names.
-                "-m" => narrowed |= !matches!(w[1], "comment" | "conntrack" | "state" | "udp" | "tcp"),
+                "-m" => {
+                    narrowed |= !matches!(w[1], "comment" | "conntrack" | "state" | "udp" | "tcp")
+                }
                 "-i" | "--in-interface" | "--sport" | "-s" | "--source" => narrowed = true,
                 _ => {}
             }

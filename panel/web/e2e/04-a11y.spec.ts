@@ -62,13 +62,20 @@ test("the dialogs pass axe and keep the keyboard inside", async ({ page }) => {
   await page.locator(".page-band .btn-primary").click();
   await expect(page.locator(".dialog")).toBeVisible();
   await scan(page, "the add-server dialog", ".dialog");
+  // the ways, in their order: internet, Cloudflare, ArvanCloud, a proxy, GRE, VXLAN, reverse
   await page.locator(".join-way").nth(1).click();
+  await expect(page.locator("#add-host2")).toBeVisible();
+  await scan(page, "the add-server dialog, through Cloudflare", ".dialog");
+  await page.locator(".join-way").nth(3).click();
+  await expect(page.locator("#add-proxy")).toBeVisible();
+  await scan(page, "the add-server dialog, through a proxy", ".dialog");
+  await page.locator(".join-way").nth(4).click();
   await expect(page.locator("#add-ip")).toBeVisible();
   await scan(page, "the add-server dialog, over GRE", ".dialog");
-  await page.locator(".join-way").nth(2).click();
+  await page.locator(".join-way").nth(5).click();
   await expect(page.locator("#add-ip")).toBeVisible();
   await scan(page, "the add-server dialog, over VXLAN", ".dialog");
-  await page.locator(".join-way").nth(3).click();
+  await page.locator(".join-way").nth(6).click();
   await expect(page.locator("#add-rhost")).toBeVisible();
   await scan(page, "the add-server dialog, the panel connects", ".dialog");
   await page.keyboard.press("Escape");

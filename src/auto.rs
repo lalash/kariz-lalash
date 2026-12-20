@@ -95,7 +95,8 @@ pub async fn bind_all(
 
 /// The dialing side of a tunnel: one transport, or all of [`KINDS`] in turn.
 pub enum Dial {
-    One(Dialer),
+    /// Boxed: a transport dialer is several times the size of the `Auto` variant.
+    One(Box<Dialer>),
     Auto {
         dialers: Vec<(TransportKind, Dialer)>,
         /// The one that connected last: where the next try starts.
@@ -105,7 +106,7 @@ pub enum Dial {
 
 impl Dial {
     pub fn one(settings: &Settings, addr: &str, tuning: &Tuning) -> io::Result<Self> {
-        Ok(Self::One(Dialer::new(settings, addr, tuning)?))
+        Ok(Self::One(Box::new(Dialer::new(settings, addr, tuning)?)))
     }
 
     pub fn auto(base: &Settings, token: &str, addr: &str, tuning: &Tuning) -> io::Result<Self> {

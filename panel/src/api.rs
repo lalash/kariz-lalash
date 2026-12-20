@@ -2578,13 +2578,7 @@ async fn links_create(
     } else {
         body.network.trim().to_owned()
     };
-    match crate::netops::create_links_as(
-        &state.hub,
-        &network,
-        body.servers,
-        body.hub,
-        body.ipv6,
-    ) {
+    match crate::netops::create_links_as(&state.hub, &network, body.servers, body.hub, body.ipv6) {
         Ok(op) => {
             audit(
                 &state,

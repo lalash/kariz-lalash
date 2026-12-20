@@ -363,13 +363,15 @@ fn run(config: Config) -> Result<()> {
 
 /// `kariz link-run`: one user-space private network link, until it fails or is stopped.
 fn link_run(path: &Path) -> Result<()> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("cannot read {}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let cfg: kariz::ulink::LinkConfig =
         toml::from_str(&text).with_context(|| format!("invalid link config {}", path.display()))?;
     cfg.check()?;
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
         .without_time()
         .init();
     #[cfg(target_os = "linux")]
