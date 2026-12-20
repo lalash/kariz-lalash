@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Erfan-XRay/Kariz/actions/workflows/ci.yml"><img src="https://github.com/Erfan-XRay/Kariz/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/Erfan-XRay/Kariz/releases"><img src="https://img.shields.io/github/v/release/Erfan-XRay/Kariz?label=version&color=34d0c3" alt="آخرین نسخه"></a>
+  <a href="https://github.com/lalash/kariz-lalash/actions/workflows/ci.yml"><img src="https://github.com/lalash/kariz-lalash/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/lalash/kariz-lalash/releases"><img src="https://img.shields.io/github/v/release/lalash/kariz-lalash?label=version&color=34d0c3" alt="آخرین نسخه"></a>
   <img src="https://img.shields.io/badge/rust-1.80%2B-e9c46a?logo=rust" alt="Rust 1.80+">
   <img src="https://img.shields.io/badge/platform-linux-12365e?logo=linux&logoColor=white" alt="Linux">
 </p>
@@ -20,6 +20,11 @@
 ---
 
 <div dir="rtl">
+
+> **kariz-lalash** شاخه‌ای از [کاریز](https://github.com/Erfan-XRay/Kariz) ساختهٔ ErfanXRay است، با
+> تانل‌های کرنلی (شبکه‌های خصوصی GRE، IPIP و FOU و فوروارد پورت در کرنل)، تقویت شبکه، BBR و tcpmux
+> سریع‌تر روی مسیرهای دور و پرافت، و راه‌های بیشتر برای رسیدن agentها به پنل (کلادفلر، آروان یا پراکسی
+> SOCKS5، با پشتیبان). نسخه‌هایش با کلید خودش امضا می‌شوند، پس نصب زیر و به‌روزرسانی‌ها از همین مخزن است.
 
 **کاریز** نامش را از کاریزهای ایران گرفته: کانال‌هایی که زیر کویر کنده‌اند و آب را از دل کوه، از میان ردیفی از چاه‌ها، بی‌آن‌که به سطح زمین بیاید به آبادی می‌رسانند. این برنامه همین کار را برای ترافیک می‌کند. دو سرور را با یک تانل سریع و رمزنگاری‌شده به هم وصل می‌کند؛ کاربرها به **ورودی** (entry) وصل می‌شوند و کاریز ترافیک TCP و UDP‌شان را به **خروجی** (exit) می‌رساند، همان سروری که به مقصدهای واقعی دسترسی دارد.
 
@@ -53,19 +58,63 @@ flowchart LR
 
 ## نصب
 
-روی سروری که پنل را نگه می‌دارد، با دسترسی root:
+### پنل (سرور اصلی)
+
+روی سروری که پنل رویش می‌رود، با کاربر root:
 
 </div>
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/Erfan-XRay/Kariz/main/scripts/kariz.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/lalash/kariz-lalash/main/scripts/kariz.sh) panel install
 ```
 
 <div dir="rtl">
 
-اسکریپت CPU سرور را تشخیص می‌دهد (x86_64، aarch64 یا armv7)، آخرین نسخه را می‌گیرد، امضایش را می‌سنجد و یک منو باز می‌کند. **نصب پنل وب** را انتخاب کنید تا نشانی پنل و یک لینک ورود یک‌بارمصرف چاپ شود. از آن به بعد کار در مرورگر است: سرورهای دیگرتان را اضافه کنید (هر کدام یک دستور را با کدی که پنل می‌دهد اجرا می‌کند) و با ویزارد بین هر دو سرور تانل بسازید.
+پردازندهٔ سرور را تشخیص می‌دهد (x86_64، aarch64 یا armv7)، آخرین نسخه را دانلود می‌کند، امضایش را بررسی می‌کند، پنل را نصب می‌کند و آدرس پنل و یک لینک ورود یک‌بارمصرف را نشان می‌دهد. بدون `panel install` منو باز می‌شود.
 
-می‌خواهید اول ببینید؟ [دموی زنده](https://erfan-xray.github.io/Kariz/fa/try/) پنل واقعی را با داده‌های نمونه اجرا می‌کند.
+### agent (بقیهٔ سرورها)
+
+در پنل: *سرورها*، *افزودن سرور*. انتخاب کنید سرور از چه راهی به پنل برسد (مستقیم، از طریق کلادفلر، آروان یا پراکسی) و دستوری را که نشان می‌دهد روی سرور جدید با root اجرا کنید. همین است، با کد خود آن سرور:
+
+</div>
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/lalash/kariz-lalash/main/scripts/kariz.sh) --agent kz1_...
+```
+
+<div dir="rtl">
+
+### بدون گیت‌هاب (سرورهای ایران)
+
+اگر سرور به گیت‌هاب نمی‌رسد، نسخه را روی کامپیوتر خودتان از [Releases](https://github.com/lalash/kariz-lalash/releases/latest) دانلود کنید: سه فایل مخصوص پردازندهٔ سرور (روی سرور `uname -m` را بزنید)، مثلاً
+
+</div>
+
+```
+kariz-v2.9.0-x86_64-linux.tar.gz
+kariz-v2.9.0-x86_64-linux.tar.gz.sha256
+kariz-v2.9.0-x86_64-linux.tar.gz.sig
+```
+
+<div dir="rtl">
+
+آن‌ها را در `/root` سرور بگذارید و بعد:
+
+</div>
+
+```bash
+cd /root && tar -xzf kariz-v2.9.0-x86_64-linux.tar.gz
+bash kariz-v2.9.0-x86_64-linux/scripts/kariz.sh panel install       # پنل
+bash kariz-v2.9.0-x86_64-linux/scripts/kariz.sh --agent kz1_...     # یا agent (کد از «افزودن سرور»)
+```
+
+<div dir="rtl">
+
+چیزی دانلود نمی‌شود: اسکریپت بعد از بررسی امضا، از فایل کنارش نصب می‌کند. برای به‌روزرسانی، همین کار را با نسخهٔ جدید انجام دهید و `kariz.sh update` را بزنید. راهنمای کامل، با به‌روزرسانی، در [docs/fa/offline.md](docs/fa/offline.md) است.
+
+### به‌روزرسانی
+
+پنل خودش و agentهایش را از *تنظیمات*، *به‌روزرسانی* به‌روز می‌کند (سرورهایی که به گیت‌هاب نمی‌رسند نسخه را از خود پنل می‌گیرند). یا روی سرور: `kariz-manager update`.
 
 ## چه چیزی دارد
 
@@ -129,6 +178,9 @@ cargo build --release --no-default-features   # بدون quic و kcp
 کاریز نرم‌افزار آزاد است و با مجوز **GNU Affero General Public License نسخهٔ ۳** منتشر می‌شود (فایل [LICENSE](LICENSE)؛ متن انگلیسی معتبر است). می‌توانید آن را اجرا کنید، بخوانید، تغییر دهید و پخش کنید. اگر نسخهٔ تغییریافته را پخش کنید یا آن را روی شبکه برای دیگران اجرا کنید، باید سورس کاملش را با همین مجوز در اختیارشان بگذارید. پروژه‌هایی که کاریز بر پایهٔ آن‌هاست در فایل [NOTICE](NOTICE) آمده‌اند.
 
 <div dir="ltr">
+
+Based on Kariz by ErfanXRay
+https://github.com/Erfan-XRay/Kariz
 
 Based on C-Tunnel by CIAUB
 https://github.com/CIAUB/C-Tunnel

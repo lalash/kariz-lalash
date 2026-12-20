@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Erfan-XRay/Kariz/actions/workflows/ci.yml"><img src="https://github.com/Erfan-XRay/Kariz/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/Erfan-XRay/Kariz/releases"><img src="https://img.shields.io/github/v/release/Erfan-XRay/Kariz?label=version&color=34d0c3" alt="Latest release"></a>
+  <a href="https://github.com/lalash/kariz-lalash/actions/workflows/ci.yml"><img src="https://github.com/lalash/kariz-lalash/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/lalash/kariz-lalash/releases"><img src="https://img.shields.io/github/v/release/lalash/kariz-lalash?label=version&color=34d0c3" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/rust-1.80%2B-e9c46a?logo=rust" alt="Rust 1.80+">
   <img src="https://img.shields.io/badge/platform-linux-12365e?logo=linux&logoColor=white" alt="Linux">
 </p>
@@ -18,6 +18,12 @@
 </p>
 
 ---
+
+> **kariz-lalash** is a fork of [Kariz](https://github.com/Erfan-XRay/Kariz) by ErfanXRay, with
+> kernel tunnels (GRE, IPIP, FOU private networks and kernel port forwarding), a network boost, BBR
+> and a faster tcpmux on long, lossy paths, and more ways for agents to reach the panel (Cloudflare,
+> ArvanCloud or a SOCKS5 proxy, with fallback). Its releases are signed with its own key, so the
+> install below and the updates come from this repository.
 
 **Kariz** (کاریز) takes its name from the qanats of Iran: channels dug under the desert that carry water
 from the mountains to the villages, through a line of wells, without ever coming to the surface.
@@ -48,18 +54,55 @@ to run it: servers, tunnels, charts and logs in a browser.
 
 ## Install
 
+### The panel (main server)
+
 On the server that will hold the panel, as root:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/Erfan-XRay/Kariz/main/scripts/kariz.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/lalash/kariz-lalash/main/scripts/kariz.sh) panel install
 ```
 
-The script finds your CPU (x86_64, aarch64 or armv7), downloads the latest release, checks its
-signature and opens a menu. Choose **Install the web panel here**: it prints the panel's address and a
-one-time login link. From then on you work in the browser. Add your other servers (each runs one command
-with a code from the panel), then make a tunnel between any two of them with the wizard.
+It finds your CPU (x86_64, aarch64 or armv7), downloads the latest release, checks its signature,
+installs the panel and prints its address and a one-time login link. Without `panel install` it opens
+the menu instead.
 
-Want to look first? The [live demo](https://erfan-xray.github.io/Kariz/try/) runs the real panel on sample data.
+### An agent (every other server)
+
+In the panel: *Servers*, *Add server*. Pick how the server reaches the panel (directly, through
+Cloudflare, through ArvanCloud or a proxy), and run the command it shows on the new server, as root. It
+is this, with the server's own code:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/lalash/kariz-lalash/main/scripts/kariz.sh) --agent kz1_...
+```
+
+### Without GitHub (servers in Iran)
+
+Where the server cannot reach GitHub, download the release on your own computer from
+[Releases](https://github.com/lalash/kariz-lalash/releases/latest): the three files for the server's CPU (`uname -m` on it), for example
+
+```
+kariz-v2.9.0-x86_64-linux.tar.gz
+kariz-v2.9.0-x86_64-linux.tar.gz.sha256
+kariz-v2.9.0-x86_64-linux.tar.gz.sig
+```
+
+copy them to `/root` on the server, then:
+
+```bash
+cd /root && tar -xzf kariz-v2.9.0-x86_64-linux.tar.gz
+bash kariz-v2.9.0-x86_64-linux/scripts/kariz.sh panel install       # the panel
+bash kariz-v2.9.0-x86_64-linux/scripts/kariz.sh --agent kz1_...     # or an agent (the code from Add server)
+```
+
+Nothing is downloaded: the script installs from the archive next to it, after checking its signature.
+To update later, do the same with the new release and run `kariz.sh update`. The whole guide, with
+updates, is in [docs/offline.md](docs/offline.md).
+
+### Updating
+
+The panel updates itself and its agents from *Settings*, *Updates* (servers without GitHub get the
+release from the panel). Or on a server: `kariz-manager update`.
 
 ## What you get
 
@@ -133,6 +176,9 @@ Kariz is free software under the **GNU Affero General Public License v3.0** ([LI
 You may run, study, modify and redistribute it. If you distribute a modified version, or run one
 for others over a network, you must offer them its full source under the same license.
 See [NOTICE](NOTICE) for the projects Kariz is based on.
+
+Based on Kariz by ErfanXRay
+https://github.com/Erfan-XRay/Kariz
 
 Based on C-Tunnel by CIAUB
 https://github.com/CIAUB/C-Tunnel

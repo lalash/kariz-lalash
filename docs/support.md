@@ -40,7 +40,7 @@ before you send.
 
 Money is not the only thing that keeps a project alive:
 
-- **Star the repository** on [GitHub](https://github.com/Erfan-XRay/Kariz): it is how others find it.
+- **Star the repository** on [GitHub](https://github.com/lalash/kariz-lalash): it is how others find it.
 - **Report a problem** with what you did, what you expected and the log
   ([Troubleshooting](troubleshooting.md) says what to collect). A report that can be repeated
   gets fixed fastest.

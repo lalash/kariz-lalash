@@ -1,6 +1,6 @@
 [Unit]
 Description=Kariz agent (connects this server to a Kariz panel)
-Documentation=https://github.com/Erfan-XRay/Kariz
+Documentation=https://github.com/lalash/kariz-lalash
 After=network-online.target
 Wants=network-online.target
 

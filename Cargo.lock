@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "kariz"
-version = "2.8.5"
+version = "2.9.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -954,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "kariz-panel"
-version = "2.8.5"
+version = "2.9.0"
 dependencies = [
  "anyhow",
  "argon2",

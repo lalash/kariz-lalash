@@ -368,7 +368,7 @@ export function Copyright() {
         Erfan_Xray
       </a>
       <span aria-hidden="true">·</span>
-      <a href="https://github.com/Erfan-XRay/Kariz" target="_blank" rel="noopener noreferrer">
+      <a href="https://github.com/lalash/kariz-lalash" target="_blank" rel="noopener noreferrer">
         Kariz
       </a>
     </p>

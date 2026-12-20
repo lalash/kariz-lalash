@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 2.9.0 - 2026-12-18
 
-Private network links say whether they are up, and keep fitting their path. Update the panel,
-then the agents from the panel.
+The first release of kariz-lalash, a fork of Kariz: kernel tunnels, a network boost, and
+more ways for agents to reach the panel. Update the panel first, then the agents from the
+panel. Releases are signed with kariz-lalash's own key.
 
 - **Is a link up?** Each server pings the other end of every GRE or VXLAN link across it every
   five seconds. *Networks* shows a dot on each link (green, red, or dashed when not known) with

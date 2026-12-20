@@ -4,7 +4,7 @@
 # in the web panel (docs/panel.md), never here.
 #
 # One line, as root:
-#   bash <(curl -fsSL https://raw.githubusercontent.com/Erfan-XRay/Kariz/main/scripts/kariz.sh)
+#   bash <(curl -fsSL https://raw.githubusercontent.com/lalash/kariz-lalash/main/scripts/kariz.sh)
 #
 # Without arguments it opens a menu. The same actions as commands (see `help`):
 #   kariz-manager install [--version vX.Y.Z] [--binary PATH]
@@ -24,7 +24,7 @@
 # run the script inside it; any command then installs from that file (docs/offline.md).
 set -euo pipefail
 
-REPO="Erfan-XRay/Kariz"
+REPO="lalash/kariz-lalash"
 BIN=/usr/local/bin/kariz
 MANAGER=/usr/local/bin/kariz-manager
 CONF_DIR=/etc/kariz
@@ -416,7 +416,7 @@ arch() {
 # The key releases are signed with. Only the release workflow has the
 # private half. It is checked with openssl (1.1.1 or later, or 3).
 RELEASE_KEY_PEM='-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEAWGxcNhmewk/DsktXLy2UgJ5ZOLS0fktw7D2/obNvjTs=
+MCowBQYDK2VwAyEADqyaK+ki2mg0Bbri1rX3Ki6mIfKQTqaDK4mIR5O34EA=
 -----END PUBLIC KEY-----'
 # A user can pin a key of their own (a fork, or a test): KARIZ_RELEASE_KEY_PEM.
 RELEASE_KEY_PEM=${KARIZ_RELEASE_KEY_PEM:-$RELEASE_KEY_PEM}
@@ -507,7 +507,7 @@ install_unit() {
     cat >"$UNIT" <<'EOF'
 [Unit]
 Description=Kariz tunnel %i
-Documentation=https://github.com/Erfan-XRay/Kariz
+Documentation=https://github.com/lalash/kariz-lalash
 After=network-online.target
 Wants=network-online.target
 
@@ -529,7 +529,7 @@ install_panel_units() {
     cat >"$PANEL_UNIT" <<'EOF'
 [Unit]
 Description=Kariz web panel
-Documentation=https://github.com/Erfan-XRay/Kariz
+Documentation=https://github.com/lalash/kariz-lalash
 After=network-online.target
 Wants=network-online.target
 
@@ -546,7 +546,7 @@ EOF
     cat >"$AGENT_UNIT" <<'EOF'
 [Unit]
 Description=Kariz agent (connects this server to a Kariz panel)
-Documentation=https://github.com/Erfan-XRay/Kariz
+Documentation=https://github.com/lalash/kariz-lalash
 After=network-online.target
 Wants=network-online.target
 
