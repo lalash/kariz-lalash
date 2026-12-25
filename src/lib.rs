@@ -19,7 +19,7 @@ mod entry;
 mod exit;
 mod gre;
 mod limit;
-mod listen;
+pub mod listen;
 mod relay;
 pub mod speedtest;
 pub mod stats;

@@ -32,7 +32,7 @@ enum Command {
         /// Where the database and the certificate go.
         #[arg(long, default_value = DEFAULT_DATA_DIR)]
         data_dir: PathBuf,
-        /// The port, instead of a random one (20000-59999).
+        /// The port, instead of a random free one (20000-59999).
         #[arg(long)]
         port: Option<u16>,
         /// Use this certificate chain (PEM) instead of making a self-signed one; needs `--key-file`.
@@ -494,6 +494,7 @@ fn serve(config: Config, config_path: &std::path::Path) -> Result<()> {
             let path = config_path.to_path_buf();
             tokio::spawn(async move { kariz_panel::manage::ensure_heal_timer(&path).await });
         }
+        kariz::listen::reserve_listen(&config.listen);
         let listener = tokio::net::TcpListener::bind(&config.listen)
             .await
             .with_context(|| format!("failed to listen on {}", config.listen))?;

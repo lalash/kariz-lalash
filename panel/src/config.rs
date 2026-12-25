@@ -134,11 +134,45 @@ pub fn random_hex(bytes: usize) -> Result<String> {
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// A random port in 20000-59999, the range the installer picks from.
-pub fn random_port() -> Result<u16> {
-    let mut buf = [0u8; 4];
-    getrandom::fill(&mut buf).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
-    Ok(20_000 + (u32::from_le_bytes(buf) % 40_000) as u16)
+/// The ports of the private links Kariz runs itself (`networks::link_port`).
+const LINK_PORTS: std::ops::RangeInclusive<u16> = 24_000..=25_999;
+
+/// A random port in 20000-59998 that is free, and the next one too (the agents use both), TCP
+/// and UDP. The ports the system takes for outgoing connections are left out (on Linux 32768
+/// and up): on a busy server any of them can be in use when the panel starts. `not` is a
+/// port to stay clear of.
+pub fn random_port(not: Option<u16>) -> Result<u16> {
+    let ephemeral = kariz::listen::ephemeral_ports();
+    let mut free = None;
+    for attempt in 0..2_000 {
+        let mut buf = [0u8; 4];
+        getrandom::fill(&mut buf).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+        let port = 20_000 + (u32::from_le_bytes(buf) % 39_999) as u16;
+        let pair = [port, port + 1];
+        // A system whose range covers all of these: any free port will do.
+        let busy_range = attempt < 1_000
+            && ephemeral
+                .as_ref()
+                .is_some_and(|range| pair.iter().any(|p| range.contains(p)));
+        if busy_range
+            || pair.iter().any(|p| LINK_PORTS.contains(p))
+            || not.is_some_and(|n| n.abs_diff(port) <= 1)
+        {
+            continue;
+        }
+        if pair.iter().all(|p| port_free(*p)) {
+            free = Some(port);
+            break;
+        }
+    }
+    free.ok_or_else(|| anyhow::anyhow!("no free port found; give one with --port"))
+}
+
+/// Whether nothing here uses `port` now, TCP or UDP: no listener, and no connection either.
+fn port_free(port: u16) -> bool {
+    let any = std::net::Ipv4Addr::UNSPECIFIED;
+    std::net::TcpListener::bind((any, port)).is_ok()
+        && std::net::UdpSocket::bind((any, port)).is_ok()
 }
 
 #[cfg(test)]
@@ -175,7 +209,19 @@ mod tests {
         assert_eq!(random_hex(3).unwrap().len(), 6);
         assert_ne!(random_hex(16).unwrap(), random_hex(16).unwrap());
         for _ in 0..50 {
-            assert!((20_000..60_000).contains(&random_port().unwrap()));
+            let port = random_port(None).unwrap();
+            assert!((20_000..59_999).contains(&port));
+            assert!(!LINK_PORTS.contains(&port) && !LINK_PORTS.contains(&(port + 1)));
+            let other = random_port(Some(port)).unwrap();
+            assert!(other.abs_diff(port) > 1);
         }
+    }
+
+    /// The port of an outgoing connection has no listener, yet nothing can listen on it.
+    #[test]
+    fn a_port_of_a_connection_is_not_free() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        assert!(!port_free(client.local_addr().unwrap().port()));
     }
 }

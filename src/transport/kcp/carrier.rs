@@ -231,6 +231,7 @@ fn icmp_unsupported() -> io::Error {
 }
 
 pub(super) fn bind_udp(addr: SocketAddr, buffer: usize, dscp: Option<u8>) -> io::Result<UdpSocket> {
+    crate::listen::reserve(addr);
     let socket = std::net::UdpSocket::bind(addr)?;
     let sock = socket2::SockRef::from(&socket);
     if let Err(e) = sock

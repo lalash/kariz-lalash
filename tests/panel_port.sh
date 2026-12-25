@@ -38,6 +38,10 @@ need_root() { :; }
 need_systemd() { :; }
 sleep() { :; }
 panel_show() { :; }
+panel_listens() { ((STARTS)); }
+# The panel's log, when it is asked why the panel did not start.
+LOG=""
+journalctl() { echo "$LOG"; }
 # The real one refuses /tmp, where these files are.
 own_file() { realpath "$1"; }
 
@@ -79,6 +83,25 @@ STARTS=0
 (panel_port 2053) >/dev/null 2>&1 && fail "a panel that did not start was not reported"
 [[ "$(panel_setting listen)" == "[::]:443" ]] || fail "listen is $(panel_setting listen) after a failed start"
 STARTS=1
+
+# A port a connection of another program holds: the start is waited for, and works once the
+# connection has ended; a panel that fails for another reason is not waited for.
+LOG="    Address in use (os error 98)"
+waited=0
+sleep() { waited=$((waited + 1)); ((waited < 20)) || STARTS=1; }
+STARTS=0
+panel_started >/dev/null 2>&1 || fail "the panel was not waited for while its port was busy"
+((waited == 20)) || fail "waited $waited times for a busy port"
+sleep() { waited=$((waited + 1)); }
+STARTS=0 waited=0
+panel_started >/dev/null 2>&1 && fail "a panel whose port stays busy was called started"
+[[ "$(panel_why)" == *"in use"*"panel port"* ]] || fail "why with a busy port: $(panel_why)"
+LOG="Error: no such certificate" waited=0
+panel_started >/dev/null 2>&1 && fail "a panel that does not start was called started"
+((waited <= 5)) || fail "waited $waited times for a panel that cannot start"
+[[ "$(panel_why)" == "no such certificate; see "* ]] || fail "why: $(panel_why)"
+sleep() { :; }
+STARTS=1 LOG=""
 
 # Asked: a refused answer is asked again, Enter keeps the port it has.
 printf '80\n2053\n' >"$dir/answers"

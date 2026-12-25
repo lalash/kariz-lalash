@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.9.2 - 2026-12-25
+
+The web panel installs on a server that is already busy with other tunnels or proxies.
+
+- **Fixed: "The panel did not start" at install on a busy server.** The random ports of the panel
+  and its agents could be ones that an outgoing connection of another program (a proxy, another
+  tunnel panel) was using at that moment, so the panel could not listen ("Address in use"). They
+  are now free ones outside the range the system gives to outgoing connections.
+- **A port Kariz listens on stays its own.** The panel, the agents and the tunnels ask the
+  kernel not to give their listening ports to outgoing connections
+  (`net.ipv4.ip_local_reserved_ports`), so an update or a restart on a busy server does not find
+  its port taken either. This covers panels and tunnels made before this version.
+- **The installer waits and says why.** If a connection holds the panel's port, the installer waits
+  for it to end (up to 90 seconds) instead of giving up after 2; if the panel still does not
+  start it shows the reason, and that `kariz-manager panel install` run again finishes the
+  installation.
+- **Installing python for the certificate leaves other services alone.** On Ubuntu, `needrestart`
+  could restart other services of the server while the installer added a package.
+
 ## 2.9.1 - 2026-12-20
 
 Three private-link kinds that hide (NeoObfs, FakeTCP, AmneziaWG), a choice of what the benchmark

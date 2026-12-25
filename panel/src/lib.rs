@@ -74,11 +74,12 @@ pub fn init_with_cert(
     let config = if config_path.exists() {
         Config::load(config_path)?
     } else {
+        let port = port.map_or_else(|| random_port(None), Ok)?;
         let config = Config {
-            listen: format!("0.0.0.0:{}", port.map_or_else(random_port, Ok)?),
+            listen: format!("0.0.0.0:{port}"),
             path: format!("k-{}", random_hex(4)?),
             data_dir: data_dir.to_path_buf(),
-            agent_listen: Some(format!("0.0.0.0:{}", random_port()?)),
+            agent_listen: Some(format!("0.0.0.0:{}", random_port(Some(port))?)),
             kariz_dir: std::path::PathBuf::from("/etc/kariz"),
             services: Default::default(),
             cert_file,

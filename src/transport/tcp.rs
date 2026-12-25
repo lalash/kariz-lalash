@@ -16,6 +16,7 @@ pub struct TcpTransportListener {
 
 impl TcpTransportListener {
     pub async fn bind(addr: &str, tuning: &Tuning) -> io::Result<Self> {
+        crate::listen::reserve_listen(addr);
         Ok(Self {
             inner: TcpListener::bind(addr).await?,
             tuning: tuning.clone(),

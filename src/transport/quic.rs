@@ -318,6 +318,7 @@ impl QuicSettings {
         addr: SocketAddr,
         server: Option<quinn::ServerConfig>,
     ) -> io::Result<Endpoint> {
+        crate::listen::reserve(addr);
         let socket = std::net::UdpSocket::bind(addr)?;
         let sock = SockRef::from(&socket);
         if let Err(e) = sock

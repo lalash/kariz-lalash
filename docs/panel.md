@@ -31,7 +31,8 @@ then writes the settings, makes the database, starts the service `kariz-panel`, 
 - **The sign-in link** works once, for 60 minutes. Open it in the browser: it signs you in
   and disappears from the address bar. Make another any time with
   `kariz-manager panel link`.
-- **The ports** are random (above 20000). The installer asks for the panel's (Enter keeps a
+- **The ports** are random (above 20000), free ones outside the range the system uses for its
+  own outgoing connections. The installer asks for the panel's (Enter keeps a
   random one), and `--port N` gives it; `kariz-manager panel port` (menu item 7, *Panel port*)
   changes it later. Only the address you open changes: the servers connected to the panel use
   the agents' port, which stays as it is. Open both the

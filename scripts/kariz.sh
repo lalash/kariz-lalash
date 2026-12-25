@@ -1149,6 +1149,53 @@ ask_server_name() {
     done
 }
 
+# Whether something listens on the panel's port (without ss: whether its service runs).
+panel_listens() {
+    local port
+    port=$(panel_setting listen)
+    command -v ss >/dev/null || { systemctl is-active --quiet kariz-panel; return; }
+    [[ -n "$(ss -H -ltn "sport = :${port##*:}" 2>/dev/null)" ]]
+}
+
+# Whether the panel's last start failed because one of its ports is in use.
+panel_port_busy() {
+    { journalctl -u kariz-panel -n 12 -o cat --no-pager 2>/dev/null || true; } | grep -q 'Address .*in use'
+}
+
+# Waits until the panel, just started, runs and listens. A port that a connection of another
+# program here holds (a busy proxy or tunnel has thousands) is let go when that connection
+# ends: systemd keeps starting the panel, and this waits up to 90 seconds for it. Any other
+# reason it does not start is reported after a few seconds.
+panel_started() {
+    local i told=0
+    for ((i = 1; i <= 45; i++)); do
+        sleep 2
+        if systemctl is-active --quiet kariz-panel && panel_listens; then
+            return 0
+        fi
+        if panel_port_busy; then
+            ((told)) || info "Another connection of this server uses the panel's port now; waiting for it to end (up to 90 seconds)."
+            told=1
+        elif ((i >= 5)); then
+            return 1
+        fi
+    done
+    return 1
+}
+
+# Why the panel did not start, in a line: the port, or the last error in its log.
+panel_why() {
+    local port why
+    port=$(panel_setting listen)
+    port=${port##*:}
+    if panel_port_busy; then
+        echo "port $port (or the agents' port) is in use by another program here. Choose another: kariz-manager panel port"
+        return 0
+    fi
+    why=$({ journalctl -u kariz-panel -n 30 -o cat --no-pager 2>/dev/null || true; } | sed -n 's/^Error: //p' | tail -n 1)
+    echo "${why:+$why; }see journalctl -u kariz-panel -n 50"
+}
+
 panel_install() {
     need_root
     need_systemd
@@ -1226,9 +1273,8 @@ panel_install() {
     fingerprint=$(printf '%s\n' "$out" | sed -n 's/.*SHA-256 \([0-9a-f]*\).*/\1/p')
     install_panel_units
     systemctl enable --now kariz-panel
-    sleep 2
-    systemctl is-active --quiet kariz-panel ||
-        die "The panel did not start: journalctl -u kariz-panel -n 50"
+    panel_started ||
+        die "The panel did not start: $(panel_why). When that is put right, run kariz-manager panel install again to finish (the password and the address)."
     ok "The web panel is running."
     ensure_heal_timer
     # An admin password of your own, so the panel can be opened without a link (a one-time
@@ -1384,8 +1430,7 @@ use_own_cert() {
     panel_set_cert "$cert" "$key"
     rm -f "$PANEL_DOMAIN"
     systemctl restart kariz-panel
-    sleep 2
-    if ! systemctl is-active --quiet kariz-panel; then
+    if ! panel_started; then
         if [[ -n "$old_cert" ]]; then panel_set_cert "$old_cert" "$old_key"; else panel_set_cert; fi
         [[ -z "$old_domain" ]] || printf '%s\n' "$old_domain" >"$PANEL_DOMAIN"
         systemctl restart kariz-panel
@@ -1430,7 +1475,7 @@ ask_panel_port() {
         if [[ -n "$_def" ]]; then
             ask _reply "Port for the panel" "$_def"
         else
-            ask _reply "Port for the panel (Enter: a random one from 20000 to 59999)" ""
+            ask _reply "Port for the panel (Enter: a free one is picked)" ""
         fi
         [[ -n "$_reply" ]] || break
         [[ "$_reply" != "$_def" ]] || break
@@ -1466,8 +1511,7 @@ panel_port() {
     install -m 0600 "$tmp" "$PANEL_CONF"
     rm -f "$tmp"
     systemctl restart kariz-panel
-    sleep 2
-    if ! systemctl is-active --quiet kariz-panel; then
+    if ! panel_started; then
         tmp=$(mktemp)
         sed "s/^listen = \".*\"/listen = \"$listen\"/" "$PANEL_CONF" >"$tmp"
         install -m 0600 "$tmp" "$PANEL_CONF"
@@ -1488,9 +1532,10 @@ certbot_ok() {
 
 # apt-get install of the packages given. A server whose package lists are stale asks the
 # mirror for versions it has since dropped (404 Not Found), so on a failure the lists are
-# fetched again, and then thrown away and fetched from scratch, before giving up.
+# fetched again, and then thrown away and fetched from scratch, before giving up. needrestart
+# (Ubuntu) is told to stay out: it would restart other services here, tunnels among them.
 apt_install() {
-    local -a get=(env DEBIAN_FRONTEND=noninteractive apt-get -y)
+    local -a get=(env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -y)
     "${get[@]}" install --no-install-recommends "$@" && return 0
     info "apt could not install $*; refreshing the package lists and trying again."
     "${get[@]}" update || true
@@ -1785,9 +1830,8 @@ switch_cert() {
     panel_set_cert "$CERT_LIVE/fullchain.pem" "$CERT_LIVE/privkey.pem"
     printf '%s\n' "$identity" >"$PANEL_DOMAIN"
     systemctl restart kariz-panel
-    sleep 2
-    systemctl is-active --quiet kariz-panel ||
-        die "The panel did not start with the new certificate: journalctl -u kariz-panel -n 50"
+    panel_started ||
+        die "The panel did not start with the new certificate: $(panel_why)"
     # The certificate of what it was before is not needed any more (and must not be renewed).
     if [[ -n "$old" && "$old" != "$(cert_name "$identity")" ]]; then
         "$CERTBOT" delete --cert-name "$old" --non-interactive >/dev/null 2>&1 || true
