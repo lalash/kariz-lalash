@@ -971,6 +971,87 @@ async fn a_server_added_over_vxlan_gets_a_vxlan_network_and_link() {
     );
 }
 
+/// *Add server* with several ways at once, a private link among them: the code carries the
+/// link and every way in the order asked for, and the server's list is the same. A list that
+/// is not valid leaves nothing made.
+#[tokio::test]
+async fn a_server_is_added_with_a_private_link_among_its_ways() {
+    use kariz_panel::routes::RouteSpec;
+    use kariz_panel::wire::{LinkKind, RouteKind};
+    let root = tempfile::tempdir().unwrap();
+    let hub = Hub::with_options(
+        Db::in_memory().unwrap(),
+        root.path().join("kariz"),
+        Arc::new(Systemd),
+        Duration::from_secs(5),
+        Some(root.path().join("panel")),
+        Some(Arc::new(Fake::default())),
+    );
+    std::fs::create_dir_all(root.path().join("panel")).unwrap();
+    hub.set_addr(LOCAL, "192.0.2.1").unwrap();
+    let domain = hub
+        .routes
+        .add_domain("cdn.example.com", "cloudflare", "", 2053)
+        .unwrap();
+    let cdn = RouteSpec {
+        kind: RouteKind::Cloudflare,
+        domain: Some(domain.id.clone()),
+        ..RouteSpec::direct()
+    };
+    let way = GreWay::Dial {
+        agent_port: 40000,
+        own: None,
+    };
+    let add = |ip: &'static str, panel: Option<&'static str>, ways: Vec<Option<RouteSpec>>| {
+        let hub = hub.clone();
+        async move {
+            hub.create_link_join_ways(None, ip, None, Some(LinkKind::Gre), None, way, panel, &ways)
+                .await
+        }
+    };
+
+    // Cloudflare first, then the link, then the panel's own address.
+    let ways = vec![Some(cdn.clone()), None, Some(RouteSpec::direct())];
+    let made = add("192.0.2.2", Some("192.0.2.1"), ways).await.unwrap();
+    let code = kariz_panel::join::decode(&made.code).unwrap();
+    assert_eq!(code.p, "192.0.2.1:40000");
+    assert_eq!(code.g.as_ref().unwrap().address, made.server_addr);
+    let labels: Vec<_> = code.r.iter().map(|r| r.label()).collect();
+    let link = format!("direct ({})", made.panel_addr);
+    assert_eq!(labels, ["cloudflare (cdn.example.com)", &link, "direct"]);
+    assert_eq!(
+        hub.routes.list(&made.id).unwrap(),
+        [
+            cdn.clone(),
+            RouteSpec::direct_to(&made.panel_addr),
+            RouteSpec::direct()
+        ]
+    );
+    // A new code for it later carries the link too, with the panel's own address dialed.
+    let again = hub
+        .create_rejoin(&made.id, "192.0.2.1:40000", None)
+        .unwrap();
+    let again = kariz_panel::join::decode(&again).unwrap();
+    assert_eq!(again.g.unwrap().name, code.g.unwrap().name);
+    assert_eq!(again.r, code.r);
+
+    // Without the panel's own address, the link is what the agent dials.
+    let made = add("192.0.2.3", None, vec![None, Some(cdn.clone())])
+        .await
+        .unwrap();
+    let code = kariz_panel::join::decode(&made.code).unwrap();
+    assert_eq!(code.p, format!("{}:40000", made.panel_addr));
+    let labels: Vec<_> = code.r.iter().map(|r| r.label()).collect();
+    assert_eq!(labels, ["direct", "cloudflare (cdn.example.com)"]);
+
+    // The same way twice: refused before anything is made.
+    let before = hub.snapshot().unwrap().len();
+    let twice = vec![None, Some(cdn.clone()), Some(cdn)];
+    let why = add("192.0.2.4", None, twice).await.unwrap_err();
+    assert_eq!(format!("{why:#}"), "bad_route");
+    assert_eq!(hub.snapshot().unwrap().len(), before);
+}
+
 /// *Add server* over a GRE link with an agents port of the server's own: the panel listens
 /// on it before any link is made, the code dials it across the link, and a reconnect keeps
 /// it (or clears it, given the panel's port). A port that is taken leaves nothing made.

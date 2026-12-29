@@ -86,7 +86,12 @@ pub struct GreJoin {
     pub server_addr: String,
     /// GRE or VXLAN, as the network makes its links.
     pub kind: LinkKind,
+    /// The new server's end, as a code carries it.
+    pub(crate) link: NetSpec,
 }
+
+/// The first agents that take a direct way to another address of the panel.
+const ROUTE_ADDR_SINCE: (u32, u32, u32) = (2, 9, 3);
 
 /// How a server that comes in over a GRE link is reached: its agent dials the panel's end
 /// of the link (on the panel's agents port, or one of the server's own), or the panel dials
@@ -792,7 +797,13 @@ impl Hub {
         if server == LOCAL {
             return Ok(());
         }
-        let routes = self.routes.for_agent(&self.routes.list(server)?)?;
+        let mut routes = self.routes.for_agent(&self.routes.list(server)?)?;
+        // An agent older than these refuses the whole list over one of them.
+        let other_address =
+            |r: &crate::wire::Route| r.kind == crate::wire::RouteKind::Direct && r.addr.is_some();
+        if !self.agent_since(server, ROUTE_ADDR_SINCE) && !routes.iter().all(other_address) {
+            routes.retain(|r| !other_address(r));
+        }
         let raw = self
             .ask_within(server, &Request::Routes { routes }, REQUEST_TIMEOUT)
             .await
@@ -878,7 +889,15 @@ impl Hub {
             .map_or(panel, |(h, _)| h)
             .trim_start_matches('[')
             .trim_end_matches(']');
-        let link = self.gre_join_spec(id, host, false);
+        // Its other ways may go across a private link too: the code then carries that one, so
+        // the new agent has it before it is connected.
+        let link = self.gre_join_spec(id, host, false).or_else(|| {
+            let list = self.routes.list(id).ok()?;
+            list.iter()
+                .filter(|r| r.on)
+                .filter_map(|r| r.host.as_deref())
+                .find_map(|h| self.gre_join_spec(id, h, false))
+        });
         self.rejoin_code(id, panel, transport, link, None)
     }
 
@@ -1006,6 +1025,66 @@ impl Hub {
             let _ = self.remove(&id);
         }
         made
+    }
+
+    /// [`Self::create_link_join`] for a server with more than one way to the panel: `ways` in
+    /// the order its agent tries them, where none is the link made here. `panel` is the
+    /// panel's address for the ways that are not the link (none: there is no such way, and
+    /// the link's own address is the one the agent dials). `way` is [`GreWay::Dial`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_link_join_ways(
+        self: &Arc<Self>,
+        name: Option<&str>,
+        public_ip: &str,
+        network: Option<&str>,
+        kind: Option<LinkKind>,
+        transport: Option<&str>,
+        way: GreWay,
+        panel: Option<&str>,
+        ways: &[Option<crate::routes::RouteSpec>],
+    ) -> Result<GreJoin> {
+        use crate::routes::RouteSpec;
+        let GreWay::Dial { agent_port, .. } = way else {
+            bail!("bad_input");
+        };
+        let list = |link: &str| -> Vec<RouteSpec> {
+            ways.iter()
+                .map(|w| match (w, panel) {
+                    (Some(w), _) => w.clone(),
+                    (None, Some(_)) => RouteSpec::direct_to(link),
+                    (None, None) => RouteSpec::direct(),
+                })
+                .collect()
+        };
+        // Checked before anything is made.
+        self.routes.check_list(&list("192.0.2.1"))?;
+        let mut made = self
+            .create_link_join(name, public_ip, network, kind, transport, way)
+            .await?;
+        let code = self
+            .routes
+            .set_list(&made.id, &list(&made.panel_addr))
+            .and_then(|()| {
+                let port = self.agent_port_of(&made.id).unwrap_or(agent_port);
+                let host = panel.unwrap_or(&made.panel_addr);
+                self.rejoin_code(
+                    &made.id,
+                    &format!("{host}:{port}"),
+                    transport,
+                    Some(made.link.clone()),
+                    None,
+                )
+            });
+        match code {
+            Ok(code) => {
+                made.code = code;
+                Ok(made)
+            }
+            Err(e) => {
+                let _ = self.remove(&made.id);
+                Err(e)
+            }
+        }
     }
 
     /// A code that brings a known server back over a GRE link between it and the panel's
@@ -1269,7 +1348,8 @@ impl Hub {
                 id: id.to_owned(),
                 name: name.to_owned(),
                 panel_addr,
-                server_addr: theirs.address,
+                server_addr: theirs.address.clone(),
+                link: theirs,
                 kind: link.kind,
                 network: self
                     .networks

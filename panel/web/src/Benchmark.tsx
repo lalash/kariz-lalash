@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { ApiError, LINK_KINDS, api, isPrivatePath, kindLabel } from "./api";
+import { ApiError, LINK_KINDS, api, isPrivatePath, kindLabel, type LinkKind } from "./api";
 import type { Bench, BenchCandidate, BenchScope, Link, ServerInfo } from "./api";
 import { describeError, useOp } from "./ops";
 import { useApp } from "./store";
@@ -43,6 +43,11 @@ const TRANSPORT_GROUPS: { key: string; items: string[] }[] = [
   { key: "kernel", items: ["gre"] },
 ];
 const TRANSPORTS = TRANSPORT_GROUPS.flatMap((g) => g.items);
+
+/** The kinds of link the benchmark's button tries, one after another: the first is the lightest, the last passes the most filters. */
+const LINK_TRIES: LinkKind[] = ["gre", "fou", "obfs"];
+/** Why a link of one kind could not be made where another kind may: blocked on the way, or a server that cannot make it. */
+const KIND_FAILED = /^(gre_blocked|fou_blocked|no_gre|no_fou|old_agent_kind)(:|$)/;
 
 /** What is left out of a benchmark, kept in this browser: what is not listed is tried, so a new kind is tried too. */
 interface Skipped {
@@ -258,12 +263,16 @@ export function BenchPanel({
   const uid = useId();
   const sniBad = sni.trim() !== "" && !SNI.test(sni.trim());
   // The private network links: a pair without one has no kernel (GRE) candidate, so the
-  // benchmark offers to make a GRE link between them and run again.
+  // benchmark offers to make one and run again: GRE, and where GRE does not get through FOU,
+  // then NeoObfs (`linkTry`: the one being tried).
   const [links, setLinks] = useState<Link[] | null>(null);
   const [linkOpId, setLinkOpId] = useState<string | null>(null);
+  const [linkTry, setLinkTry] = useState(0);
+  const [linkMade, setLinkMade] = useState<LinkKind | null>(null);
+  const [linkAsking, setLinkAsking] = useState(false);
   const [linkError, setLinkError] = useState("");
   const linkOp = useOp(linkOpId);
-  const linking = !!linkOpId && (!linkOp || linkOp.state === "running");
+  const linking = linkAsking || (!!linkOpId && (linkOp?.id !== linkOpId || linkOp.state === "running"));
   const loadLinks = () =>
     api
       .networks()
@@ -293,6 +302,8 @@ export function BenchPanel({
     let alive = true;
     setLoaded(false);
     setBench(null);
+    setLinkMade(null);
+    setLinkError("");
     api
       .benchLast(entry, exit)
       .then((r) => alive && setBench(r.bench))
@@ -348,12 +359,18 @@ export function BenchPanel({
     }
   };
 
-  const makeLink = async () => {
+  const makeLink = async (turn = 0) => {
     setLinkError("");
+    setLinkMade(null);
+    setLinkTry(turn);
+    setLinkAsking(true);
     try {
-      setLinkOpId((await api.linkPairGre(entry, exit)).op);
+      setLinkOpId((await api.linkPair(entry, exit, LINK_TRIES[turn])).op);
     } catch (e) {
+      setLinkOpId(null);
       setLinkError(describeError(t, e instanceof ApiError ? e.code : String(e), names));
+    } finally {
+      setLinkAsking(false);
     }
   };
 
@@ -361,13 +378,18 @@ export function BenchPanel({
   useEffect(() => {
     if (!linkOp || linkOp.state === "running") return;
     if (linkOp.state === "failed") {
+      if (linkTry + 1 < LINK_TRIES.length && KIND_FAILED.test(linkOp.error ?? "")) {
+        void makeLink(linkTry + 1);
+        return;
+      }
       setLinkError(describeError(t, linkOp.error ?? "", names));
       setLinkOpId(null);
       return;
     }
     setLinkOpId(null);
+    if (linkTry > 0) setLinkMade(LINK_TRIES[linkTry]);
     void loadLinks().then(() => start());
-  }, [linkOp?.state]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [linkOp?.id, linkOp?.state]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const stop = () => {
     if (bench) void api.benchStop(bench.id).catch(() => {});
@@ -418,8 +440,13 @@ export function BenchPanel({
       <Icon name="link" size={18} />
       <p className="small">{t("bench.link.none")}</p>
       <button className="btn btn-sm btn-ghost" type="button" disabled={linking || starting} onClick={() => void makeLink()}>
-        {linking ? t("bench.link.making") : t("bench.link.make")}
+        {linking ? t("bench.link.making", { kind: kindLabel(LINK_TRIES[linkTry]) }) : t("bench.link.make")}
       </button>
+      {linking && linkTry > 0 && (
+        <p className="small wide" role="status">
+          {t("bench.link.next", { before: kindLabel(LINK_TRIES[linkTry - 1]), kind: kindLabel(LINK_TRIES[linkTry]) })}
+        </p>
+      )}
       {linkError && (
         <p className="err small" role="alert">
           {linkError}
@@ -427,6 +454,9 @@ export function BenchPanel({
       )}
     </div>
   );
+
+  // The link was made with another kind than GRE: say which, and why.
+  const linkNote = linkMade && linked && <p className="small muted">{t("bench.link.other", { kind: kindLabel(linkMade) })}</p>;
 
   const scopePicker = <ScopePicker skip={skip} paths={scopePaths} onChange={setSkip} />;
 
@@ -454,6 +484,7 @@ export function BenchPanel({
         </div>
         {scopePicker}
         {linkOffer}
+        {linkNote}
         {sniField}
         {errorLine}
       </div>
@@ -710,6 +741,7 @@ export function BenchPanel({
 
       {scopePicker}
       {linkOffer}
+      {linkNote}
       {sniField}
       {errorLine}
     </div>

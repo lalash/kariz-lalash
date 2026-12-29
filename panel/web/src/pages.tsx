@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, api, kindLabel } from "./api";
-import type { GreJoin, LinkKind, LinkTransport, PanelAddresses, ServerInfo, SessionRow } from "./api";
+import type { GreJoin, JoinWayAsk, LinkKind, LinkTransport, PanelAddresses, ServerInfo, SessionRow } from "./api";
 import { bytesPerSec, pairTunnels, rateParts } from "./derive";
 import type { TunnelState } from "./derive";
 import type { Route } from "./App";
@@ -13,7 +13,7 @@ import { TelegramSection } from "./Telegram";
 import { AutoRestartDialog } from "./AutoRestart";
 import { ServerFixDialog } from "./ServerFix";
 import { BoostDialog } from "./Boost";
-import { DomainsCard, RoutesDialog, proxyOk, viaLabel } from "./Routes";
+import { DomainsCard, proxyOk, viaLabel } from "./Routes";
 import type { Domain } from "./api";
 import { describeError } from "./ops";
 import { useNetworks } from "./Networks";
@@ -465,33 +465,38 @@ function Meter({ label, pct }: { label: string; pct: number | null }) {
 }
 
 /**
- * How a new server joins: its agent dials the panel over the internet (the panel's public address) or over a
- * private GRE link the panel sets up for it, or the panel dials the agent (reverse).
+ * How a new server's agent dials the panel: over the internet (the panel's public address), across a private GRE
+ * or VXLAN link the panel makes for it, through one of the panel's domains on a CDN (`cdn:ID`) or through a proxy.
+ * Any of them together, in the order they are tried. Or the panel dials the agent (reverse), which goes alone.
  */
-type JoinWay = "internet" | "cloudflare" | "arvan" | "proxy" | "gre" | "vxlan" | "reverse";
+type JoinWay = "internet" | "gre" | "vxlan" | "proxy" | `cdn:${string}`;
+type JoinCard = "internet" | "cloudflare" | "arvan" | "proxy" | "gre" | "vxlan" | "reverse";
+const JOIN_CARDS: JoinCard[] = ["internet", "cloudflare", "arvan", "proxy", "gre", "vxlan", "reverse"];
 
 /** The port a reverse agent listens on, until another is typed. */
 const REVERSE_PORT = "29001";
 
 function AddServer({ servers, agentsOn, onClose }: { servers: ServerInfo[]; agentsOn: boolean; onClose: () => void }) {
-  const { t, lang, digitsOf, toast } = useApp();
-  const [way, setWay] = useState<JoinWay>("internet");
+  const { t, lang, num, digitsOf, toast } = useApp();
+  // The ways picked, in the order the agent tries them; `reverse` leaves them as they were.
+  const [ways, setWays] = useState<JoinWay[]>(["internet"]);
+  const [reverse, setReverse] = useState(false);
   const [name, setName] = useState("");
   const [host, setHost] = useState(location.hostname.replace(/^\[|\]$/g, ""));
   const [transport, setTransport] = useState<LinkTransport>("auto");
-  // Through a CDN (one of the panel's domains) or a SOCKS5 proxy first; the panel's address is the fallback.
-  const viaCdn = way === "cloudflare" || way === "arvan";
   const [domains, setDomains] = useState<Domain[]>([]);
-  const [domainId, setDomainId] = useState("");
   const [joinProxy, setJoinProxy] = useState("");
+  // Whether the ways were changed here: until then, the panel's domains follow the internet as fallbacks.
+  const touched = useRef(false);
   useEffect(() => {
     api
       .domains()
-      .then((r) => setDomains(r.domains))
+      .then((r) => {
+        setDomains(r.domains);
+        if (!touched.current) setWays(["internet", ...r.domains.map((d): JoinWay => `cdn:${d.id}`)]);
+      })
       .catch(() => {});
   }, []);
-  const kindDomains = domains.filter((d) => d.kind === way);
-  const pickedDomain = kindDomains.find((d) => d.id === domainId) ?? kindDomains[0];
   // An agents port of its own (empty: the panel's).
   const [ownPort, setOwnPort] = useState("");
   // Over GRE: the new server's public IPv4 address, and the network its link takes its addresses from.
@@ -507,8 +512,12 @@ function AddServer({ servers, agentsOn, onClose }: { servers: ServerInfo[]; agen
   const [revGre, setRevGre] = useState(false);
   const [revKind, setRevKind] = useState<LinkKind>("gre");
   // Over a private link the panel makes (GRE or VXLAN), and its kind.
-  const overLink = way === "gre" || way === "vxlan";
-  const linkKind: LinkKind = way === "vxlan" ? "vxlan" : "gre";
+  const has = (w: JoinWay) => !reverse && ways.includes(w);
+  const overLink = has("gre") || has("vxlan");
+  const linkKind: LinkKind = has("vxlan") ? "vxlan" : "gre";
+  // The panel's own address is dialed directly and through a proxy; the agents port also across the link.
+  const byHost = has("internet") || has("proxy");
+  const byPort = has("internet") || overLink;
   const [busy, setBusy] = useState(false);
   const [own, setOwn] = useState<PanelAddresses | null>(null);
   const [code, setCode] = useState("");
@@ -541,43 +550,45 @@ function AddServer({ servers, agentsOn, onClose }: { servers: ServerInfo[]; agen
     setBusy(true);
     try {
       known.current = new Set(servers.map((s) => s.id));
-      if (overLink) {
-        const made = await api.joinGre(name.trim() || undefined, ip.trim(), networkOfKind(networks, netId, linkKind), "auto", linkKind, ownPort ? +ownPort : undefined);
-        setGre(made);
-        setCode(made.code);
-        setLeft(made.valid_for);
-      } else if (way === "reverse" && revGre) {
+      if (reverse && revGre) {
         const made = await api.joinReverse(name.trim() || undefined, "", +rport, transport, { ip: ip.trim(), network: networkOfKind(networks, netId, revKind), kind: revKind });
         setGre(made as GreJoin);
         setRev({ addr: hostPort(made.server_addr ?? "", rport.trim()), port: +rport });
         setCode(made.code);
         setLeft(made.valid_for);
-      } else if (way === "reverse") {
+      } else if (reverse) {
         const made = await api.joinReverse(name.trim() || undefined, rhost.trim(), +rport, transport);
         setRev({ addr: hostPort(rhost.trim().replace(/^\[|\]$/g, ""), rport.trim()), port: +rport });
         setCode(made.code);
         setLeft(made.valid_for);
-      } else if (viaCdn || way === "proxy") {
-        const made = await api.joinCode(name.trim() || undefined, host.trim(), "auto", undefined, {
-          route: way as "cloudflare" | "arvan" | "proxy",
-          domain: viaCdn ? pickedDomain?.id : undefined,
-          proxy: way === "proxy" ? joinProxy.trim() : undefined,
-        });
-        setCode(made.code);
-        setLeft(made.valid_for);
       } else {
-        const made = await api.joinCode(name.trim() || undefined, host.trim(), transport, ownPort ? +ownPort : undefined);
+        const asked = ways.map((w): JoinWayAsk => {
+          if (w === "internet") return { way: "direct" };
+          if (w === "gre" || w === "vxlan") return { way: "link" };
+          if (w === "proxy") return { way: "proxy", proxy: joinProxy.trim() };
+          const d = domains.find((x) => `cdn:${x.id}` === w);
+          return { way: d?.kind ?? "cloudflare", domain: d?.id };
+        });
+        const made = await api.joinCode(
+          name.trim() || undefined,
+          (byHost && host.trim()) || own?.v4 || here,
+          byPort ? transport : "auto",
+          byPort && ownPort ? +ownPort : undefined,
+          asked,
+          overLink ? { ip: ip.trim(), network: networkOfKind(networks, netId, linkKind), kind: linkKind } : undefined,
+        );
+        if (overLink) setGre(made as GreJoin);
         setCode(made.code);
         setLeft(made.valid_for);
       }
     } catch (e) {
       if (overLink) setError(e instanceof ApiError ? (agentPortError(t, e.code, names) ?? greJoinError(t, e.code, names)) : String(e));
-      else if (way === "reverse" && revGre && !portOk) setError(t("add.rev.err.input"));
-      else if (way === "reverse" && revGre) setError(e instanceof ApiError ? greJoinError(t, e.code, names) : String(e));
-      else if (way === "reverse") setError(e instanceof ApiError && e.code !== "bad_input" ? greJoinError(t, e.code, names) : t("add.rev.err.input"));
-      else if ((viaCdn || way === "proxy") && e instanceof ApiError && e.code !== "agents_off") setError(describeError(t, e.code, names));
+      else if (reverse && revGre && !portOk) setError(t("add.rev.err.input"));
+      else if (reverse && revGre) setError(e instanceof ApiError ? greJoinError(t, e.code, names) : String(e));
+      else if (reverse) setError(e instanceof ApiError && e.code !== "bad_input" ? greJoinError(t, e.code, names) : t("add.rev.err.input"));
       else if (e instanceof ApiError && agentPortError(t, e.code, names)) setError(agentPortError(t, e.code, names) ?? "");
-      else setError(e instanceof ApiError && e.code === "agents_off" ? t("add.off") : t("add.bad"));
+      else if (e instanceof ApiError && e.code === "agents_off") setError(t("add.off"));
+      else setError(e instanceof ApiError && e.code !== "bad_input" ? describeError(t, e.code, names) : t("add.bad"));
     } finally {
       setBusy(false);
     }
@@ -585,13 +596,12 @@ function AddServer({ servers, agentsOn, onClose }: { servers: ServerInfo[]; agen
 
   const mmss = `${String(Math.floor(left / 60)).padStart(2, "0")}:${String(left % 60).padStart(2, "0")}`;
   const mainPort = own?.agent_port ?? null;
-  const port = way === "internet" || overLink ? agentPortOf(ownPort, mainPort) : mainPort;
+  const port = byPort ? agentPortOf(ownPort, mainPort) : mainPort;
   const here = location.hostname.replace(/^\[|\]$/g, "");
   const choices: [string, string][] = [
     ...(own?.v4 ? [[t("add.addr.v4"), own.v4] as [string, string]] : []),
     ...(own?.v6 ? [[t("add.addr.v6"), own.v6] as [string, string]] : []),
     ...(here && here !== own?.v4 && here !== own?.v6 ? [[t("add.addr.here"), here] as [string, string]] : []),
-    ...(own?.gre ?? []).map((g) => [t("add.addr.gre", { kind: kindLabel(g.kind), network: g.network, server: servers.find((s) => s.id === g.server)?.name ?? g.server }), g.addr] as [string, string]),
   ];
   const greHost = (own?.gre ?? []).some((g) => g.addr === host.trim());
   const portText = (x: LinkTransport) => (port == null ? "?" : String(x === "wss" || x === "quic" ? port + 1 : port));
@@ -601,20 +611,46 @@ function AddServer({ servers, agentsOn, onClose }: { servers: ServerInfo[]; agen
   const panelPublic = panelEnd(own, ip);
   const ipOk = linkIpOk(ip);
   const portOk = /^\d+$/.test(rport) && +rport > 0 && +rport < 65535;
-  const ready =
-    overLink
-      ? ipOk && panelPublic !== null && agentPortOk(ownPort)
-      : way === "reverse"
-        ? revGre
-          ? ipOk && panelPublic !== null && portOk
-          : reverseOk(rhost, rport)
-        : viaCdn
-          ? !!host.trim() && !!pickedDomain
-          : way === "proxy"
-            ? !!host.trim() && proxyOk(joinProxy)
-            : !!host.trim() && agentPortOk(ownPort);
+  const ready = reverse
+    ? revGre
+      ? ipOk && panelPublic !== null && portOk
+      : reverseOk(rhost, rport)
+    : ways.length > 0 && (!overLink || (ipOk && panelPublic !== null)) && (!byPort || agentPortOk(ownPort)) && (!byHost || !!host.trim()) && (!has("proxy") || proxyOk(joinProxy));
   // The panel needs no agents port of its own when it is the one that connects.
-  const blocked = !agentsOn && way !== "reverse";
+  const blocked = !agentsOn && !reverse;
+  const change = (next: JoinWay[]) => {
+    touched.current = true;
+    setWays(next);
+    setError("");
+  };
+  const waysOf = (card: JoinCard): JoinWay[] =>
+    card === "cloudflare" || card === "arvan" ? domains.filter((d) => d.kind === card).map((d): JoinWay => `cdn:${d.id}`) : card === "reverse" ? [] : [card];
+  const pick = (card: JoinCard) => {
+    if (card === "reverse") {
+      setReverse(!reverse);
+      setError("");
+      return;
+    }
+    // Back from reverse: the ways picked before are there again, with this one.
+    const back = reverse;
+    setReverse(false);
+    const mine = waysOf(card);
+    const on = mine.some((w) => ways.includes(w));
+    if (on) return back ? setError("") : change(ways.filter((w) => !mine.includes(w)));
+    // The code carries one private link: the other kind takes the place of the one picked.
+    const other: JoinWay | null = card === "gre" ? "vxlan" : card === "vxlan" ? "gre" : null;
+    if (other && ways.includes(other)) return change(ways.map((w) => (w === other ? mine[0] : w)));
+    change([...ways, ...mine]);
+  };
+  const moveWay = (i: number, by: number) => {
+    const next = [...ways];
+    [next[i], next[i + by]] = [next[i + by], next[i]];
+    change(next);
+  };
+  const wayName = (w: JoinWay) => {
+    const d = domains.find((x) => `cdn:${x.id}` === w);
+    return d ? `${t(`route.${d.kind}`)} · ${d.name}` : t(`add.row.${w}`);
+  };
   const transportField = (help: string) => (
     <div className="field">
       <span className="label">{t("add.transport")}</span>
@@ -663,48 +699,99 @@ function AddServer({ servers, agentsOn, onClose }: { servers: ServerInfo[]; agen
           <div className="field">
             <span className="label">{t("add.way")}</span>
             <div className="join-ways" role="group" aria-label={t("add.way")}>
-              {(["internet", "cloudflare", "arvan", "proxy", "gre", "vxlan", "reverse"] as JoinWay[]).map((w) => (
-                <button
-                  key={w}
-                  type="button"
-                  className="join-way"
-                  aria-pressed={way === w}
-                  onClick={() => {
-                    setWay(w);
-                    setError("");
-                  }}
-                >
-                  <Icon name={w === "gre" || w === "vxlan" ? "networks" : w === "reverse" ? "back" : w === "internet" ? "map" : "link"} size={18} />
-                  <b>{t(`add.way.${w}`)}</b>
-                  <span>{t(`add.way.${w}.d`)}</span>
-                </button>
-              ))}
+              {JOIN_CARDS.map((w) => {
+                const mine = waysOf(w);
+                const place = reverse ? -1 : ways.findIndex((x) => mine.includes(x));
+                const none = (w === "cloudflare" || w === "arvan") && mine.length === 0;
+                return (
+                  <button key={w} type="button" className="join-way" aria-pressed={w === "reverse" ? reverse : place >= 0} disabled={none} onClick={() => pick(w)}>
+                    <Icon name={w === "gre" || w === "vxlan" ? "networks" : w === "reverse" ? "back" : w === "internet" ? "map" : "link"} size={18} />
+                    <b>
+                      {t(`add.way.${w}`)}
+                      {place >= 0 && <i className="join-place">{num(place + 1)}</i>}
+                    </b>
+                    <span>{none ? t("add.cdn.none", { kind: t(`route.${w}`) }) : t(`add.way.${w}.d`)}</span>
+                  </button>
+                );
+              })}
             </div>
+            <span className="help">{t("add.way.many")}</span>
           </div>
+          {!reverse && (
+            <div className="field">
+              <span className="label">{t("add.order")}</span>
+              {ways.length === 0 ? (
+                <span className="err">{t("add.order.none")}</span>
+              ) : (
+                <ol className="route-list">
+                  {ways.map((w, i) => {
+                    const row = wayName(w);
+                    return (
+                      <li key={w}>
+                        <div className="route-row">
+                          <span className="route-name">{row}</span>
+                          <span className="grow" />
+                          <button className="btn btn-quiet btn-sm" type="button" aria-label={`${t("route.up")}: ${row}`} disabled={i === 0} onClick={() => moveWay(i, -1)}>
+                            ↑
+                          </button>
+                          <button className="btn btn-quiet btn-sm" type="button" aria-label={`${t("route.down")}: ${row}`} disabled={i === ways.length - 1} onClick={() => moveWay(i, 1)}>
+                            ↓
+                          </button>
+                          <button className="btn btn-quiet btn-sm" type="button" aria-label={`${t("add.order.remove")}: ${row}`} onClick={() => change(ways.filter((x) => x !== w))}>
+                            <Icon name="x" size={16} />
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ol>
+              )}
+              <span className="help">{t(ways.length === 1 ? "add.order.one" : "add.order.d")}</span>
+            </div>
+          )}
           <div className="field">
             <label htmlFor="add-name">{t("add.name")}</label>
             <input className="text mono" id="add-name" dir="ltr" placeholder="istanbul-1" value={name} onChange={(e) => setName(e.target.value)} />
             <span className="help">{t(overLink ? "add.gre.nameHelp" : "add.nameHelp")}</span>
           </div>
-          {way === "internet" && (
+          {byHost && (
+            <div className="field">
+              <label htmlFor="add-host">{t("add.host")}</label>
+              {choices.length > 1 && (
+                <div className="addr-picks" role="group" aria-label={t("add.host")}>
+                  {choices.map(([label, value]) => (
+                    <button key={value} type="button" className="addr-pick" aria-pressed={host === value} onClick={() => setHost(value)}>
+                      <span>{label}</span>
+                      <code dir="ltr">{value}</code>
+                    </button>
+                  ))}
+                </div>
+              )}
+              <input className="text mono" id="add-host" dir="ltr" value={host} onChange={(e) => setHost(e.target.value)} />
+              <span className="help">{t("add.addrHelp")}</span>
+              {greHost && <span className="help">{t("add.greHelp")}</span>}
+            </div>
+          )}
+          {has("proxy") && (
+            <div className="field">
+              <label htmlFor="add-proxy">{t("route.proxy")}</label>
+              <input className="text mono" id="add-proxy" dir="ltr" placeholder="socks5://127.0.0.1:10808" value={joinProxy} onChange={(e) => setJoinProxy(e.target.value)} />
+              <span className="help">{t("route.proxyHelp")}</span>
+              {!!joinProxy.trim() && !proxyOk(joinProxy) && <span className="err">{t("route.proxyBad")}</span>}
+            </div>
+          )}
+          {overLink && (
             <>
-              <div className="field">
-                <label htmlFor="add-host">{t("add.host")}</label>
-                {choices.length > 1 && (
-                  <div className="addr-picks" role="group" aria-label={t("add.host")}>
-                    {choices.map(([label, value]) => (
-                      <button key={value} type="button" className="addr-pick" aria-pressed={host === value} onClick={() => setHost(value)}>
-                        <span>{label}</span>
-                        <code dir="ltr">{value}</code>
-                      </button>
-                    ))}
-                  </div>
-                )}
-                <input className="text mono" id="add-host" dir="ltr" value={host} onChange={(e) => setHost(e.target.value)} />
-                <span className="help">{t("add.addrHelp")}</span>
-                {greHost && <span className="help">{t("add.greHelp")}</span>}
-                <span className="err">{error}</span>
-              </div>
+              <NewGreLinkFields id="add-ip" ip={ip} onIp={setIp} ipLabel={t("add.gre.ip")} error={error} networks={networks} netId={netId} onNet={setNetId} panelPublic={panelPublic} kind={linkKind} />
+              <ol className="gre-steps">
+                <li>{t("add.gre.step1", { kind: kindLabel(linkKind) })}</li>
+                <li>{t("add.gre.step2")}</li>
+                <li>{t(linkKind === "vxlan" ? "add.vx.step3" : "add.gre.step3")}</li>
+              </ol>
+            </>
+          )}
+          {byPort && (
+            <>
               <AgentPortField id="add-port" value={ownPort} onChange={setOwnPort} main={mainPort} />
               <div className="field">
                 <span className="label">{t("add.transport")}</span>
@@ -714,7 +801,7 @@ function AddServer({ servers, agentsOn, onClose }: { servers: ServerInfo[]; agen
                   onChange={setTransport}
                 />
                 <span className="help">{t(`add.x.${transport}.d`, { p: portText(transport) })}</span>
-                {openList && (
+                {openList && has("internet") && (
                   <span className="help">
                     {t("add.ports", { list: "" })}
                     <code dir="ltr">{openList}</code>
@@ -724,42 +811,12 @@ function AddServer({ servers, agentsOn, onClose }: { servers: ServerInfo[]; agen
               </div>
             </>
           )}
-          {(viaCdn || way === "proxy") && (
-            <>
-              {viaCdn && (
-                <div className="field">
-                  <label htmlFor="add-domain">{t("add.cdn.domain")}</label>
-                  {kindDomains.length ? (
-                    <select className="text mono" id="add-domain" dir="ltr" value={pickedDomain?.id ?? ""} onChange={(e) => setDomainId(e.target.value)}>
-                      {kindDomains.map((d) => (
-                        <option key={d.id} value={d.id}>
-                          {d.name} · {(d.clean_ip || d.name) + ":" + d.port}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <span className="err">{t("add.cdn.none", { kind: t(`route.${way}`) })}</span>
-                  )}
-                  <span className="help">{t("add.cdn.help")}</span>
-                </div>
-              )}
-              {way === "proxy" && (
-                <div className="field">
-                  <label htmlFor="add-proxy">{t("route.proxy")}</label>
-                  <input className="text mono" id="add-proxy" dir="ltr" placeholder="socks5://127.0.0.1:10808" value={joinProxy} onChange={(e) => setJoinProxy(e.target.value)} />
-                  <span className="help">{t("route.proxyHelp")}</span>
-                  {!!joinProxy.trim() && !proxyOk(joinProxy) && <span className="err">{t("route.proxyBad")}</span>}
-                </div>
-              )}
-              <div className="field">
-                <label htmlFor="add-host2">{t("add.cdn.fallback")}</label>
-                <input className="text mono" id="add-host2" dir="ltr" value={host} onChange={(e) => setHost(e.target.value)} />
-                <span className="help">{t("add.cdn.fallbackHelp")}</span>
-                <span className="err">{error}</span>
-              </div>
-            </>
+          {!reverse && !overLink && error && (
+            <span className="err" role="alert">
+              {error}
+            </span>
           )}
-          {way === "reverse" && (
+          {reverse && (
             <>
               <div className="field">
                 <label className="check">
@@ -826,17 +883,6 @@ function AddServer({ servers, agentsOn, onClose }: { servers: ServerInfo[]; agen
               </ol>
             </>
           )}
-          {overLink && (
-            <>
-              <NewGreLinkFields id="add-ip" ip={ip} onIp={setIp} ipLabel={t("add.gre.ip")} error={error} networks={networks} netId={netId} onNet={setNetId} panelPublic={panelPublic} kind={linkKind} />
-              <AgentPortField id="add-port" value={ownPort} onChange={setOwnPort} main={mainPort} />
-              <ol className="gre-steps">
-                <li>{t("add.gre.step1", { kind: kindLabel(linkKind) })}</li>
-                <li>{t("add.gre.step2")}</li>
-                <li>{t(linkKind === "vxlan" ? "add.vx.step3" : "add.gre.step3")}</li>
-              </ol>
-            </>
-          )}
         </>
       )}
       {code && (
@@ -872,7 +918,7 @@ function AddServer({ servers, agentsOn, onClose }: { servers: ServerInfo[]; agen
                 {t("add.offlineLink")}
               </a>
             </span>
-            {(!gre || rev) && transport !== "auto" && <span className="help">{t("add.via", { t: t(`add.x.${transport}`) })}</span>}
+            {(rev || byPort) && transport !== "auto" && <span className="help">{t("add.via", { t: t(`add.x.${transport}`) })}</span>}
             <span className="countdown">{joined ? "" : t("add.valid", { m: digitsOf(mmss) })}</span>
           </div>
           <div className={`waiting ${joined ? "done" : ""}`}>
@@ -915,7 +961,6 @@ export function ServersPage({ servers, loaded, agentsOn, onChanged }: { servers:
   const [fixing, setFixing] = useState<string | null>(null);
   const [auto, setAuto] = useState<string | null>(null);
   const [boosting, setBoosting] = useState<ServerInfo | null>(null);
-  const [routing, setRouting] = useState<ServerInfo | null>(null);
   const [usageOf, setUsageOf] = useState<ServerInfo | null>(null);
   // The order being arranged, while the page is in its Arrange mode.
   const [order, setOrder] = useState<string[] | null>(null);
@@ -1099,7 +1144,6 @@ export function ServersPage({ servers, loaded, agentsOn, onChanged }: { servers:
                               { label: t("us.open"), icon: "gauge", run: () => setUsageOf(s) },
                               { label: t("srv.auto"), icon: "clock", run: () => setAuto(s.id) },
                               { label: t("srv.boost"), icon: "bolt", run: () => setBoosting(s) },
-                              ...(!s.local ? [{ label: t("route.button"), icon: "link", run: () => setRouting(s) }] : []),
                               ...(!s.local && s.online ? [{ label: t("srv.edit"), icon: "edit", run: () => setFixing(s.id) }] : []),
                               ...(!s.local ? [{ label: t("srv.remove"), icon: "trash", danger: true, run: () => setRemoving(s) }] : []),
                             ]}
@@ -1231,17 +1275,11 @@ export function ServersPage({ servers, loaded, agentsOn, onChanged }: { servers:
                     <Icon name="bolt" size={16} />
                     {t("srv.boost")}
                   </button>
-                  {!s.local && (
-                    <button className="btn btn-quiet btn-sm" type="button" onClick={() => setRouting(s)} title={s.health?.via ? t("route.via", { via: viaLabel(t, s.health.via) }) : undefined}>
-                      <Icon name="link" size={16} />
-                      {t("route.button")}
-                      {s.health?.via && !s.health.via.startsWith("direct") && <span className="badge">{viaLabel(t, s.health.via).split(" ")[0]}</span>}
-                    </button>
-                  )}
                   {!s.local && s.online && (
-                    <button className="btn btn-quiet btn-sm" type="button" onClick={() => setFixing(s.id)}>
+                    <button className="btn btn-quiet btn-sm" type="button" onClick={() => setFixing(s.id)} title={s.health?.via ? t("route.via", { via: viaLabel(t, s.health.via) }) : undefined}>
                       <Icon name="edit" size={16} />
                       {t("srv.edit")}
+                      {s.health?.via && !s.health.via.startsWith("direct") && <span className="badge">{viaLabel(t, s.health.via).split(" ")[0]}</span>}
                     </button>
                   )}
                   {!s.local && (
@@ -1271,7 +1309,6 @@ export function ServersPage({ servers, loaded, agentsOn, onChanged }: { servers:
       )}
       {usageOf && <ServerUsageDialog id={usageOf.id} name={usageOf.name} onClose={() => setUsageOf(null)} />}
       {boosting && <BoostDialog server={boosting.id} name={boosting.name} offline={!boosting.online} onClose={() => setBoosting(null)} />}
-      {routing && <RoutesDialog server={servers.find((s) => s.id === routing.id) ?? routing} onClose={() => setRouting(null)} />}
       {auto && servers.find((s) => s.id === auto) && (
         <AutoRestartDialog server={auto} name={servers.find((s) => s.id === auto)!.name} offline={!servers.find((s) => s.id === auto)!.online} onClose={() => setAuto(null)} />
       )}

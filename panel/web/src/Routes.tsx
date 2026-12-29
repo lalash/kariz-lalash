@@ -1,16 +1,18 @@
 import { useEffect, useState } from "react";
+import type { ReactNode } from "react";
 import * as cal from "./calendar";
 import { api, ApiError } from "./api";
 import type { Domain, RouteCheck, RouteKind, RouteSpec, ServerInfo } from "./api";
 import { describeError } from "./ops";
 import { useApp } from "./store";
-import { Card, Dialog, Icon } from "./ui";
+import { Card, Icon } from "./ui";
 
 /** A way's name: `Cloudflare · cdn.example.com`, `Proxy · 127.0.0.1:1080`. */
 export function routeName(t: (k: string, v?: Record<string, string | number>) => string, r: RouteSpec, domains: Domain[]): string {
   const kind = t(`route.${r.kind}`);
   if (r.domain) return `${kind} · ${domains.find((d) => d.id === r.domain)?.name ?? "?"}`;
   if (r.proxy) return `${kind} · ${proxyAddr(r.proxy)}`;
+  if (r.host) return `${kind} · ${r.host}`;
   return kind;
 }
 
@@ -28,17 +30,27 @@ export function viaLabel(t: (k: string, v?: Record<string, string | number>) => 
   return `${t(`route.${kind}`)}${rest ? ` ${rest}` : ""}`;
 }
 
+/** Whether an agent of this version follows a new list at once (an older one: after it is restarted). */
+export function followsAtOnce(version: string | null | undefined): boolean {
+  const [a = 0, b = 0, c = 0] = (version ?? "").split(/[.-]/).map(Number);
+  return a > 2 || (a === 2 && (b > 9 || (b === 9 && c >= 3)));
+}
+
+/** What the panel keeps of the list shown: a proxy way only once it has a proxy. */
+const kept = (list: RouteSpec[]) => list.filter((r) => r.kind !== "proxy" || !!r.proxy?.trim()).map((r) => (r.proxy ? { ...r, proxy: r.proxy.trim() } : r));
+
 /**
- * A server's ways to the panel: the order its agent tries them in, which are on, a proxy of its own, a check of
- * each now, and the way its link came by.
+ * A server's ways to the panel, in its Edit form: the order its agent tries them in, which are on, a proxy of
+ * its own, and a check of each now. `direct` is drawn under the direct way (the address, port and protocol it
+ * dials, which need a new code). `links` are the private links between the server and the panel's, by the panel's
+ * address on each: the agent can also reach the panel across them.
  */
-export function RoutesDialog({ server, onClose }: { server: ServerInfo; onClose: () => void }) {
+export function RoutesField({ server, directAt, direct, links }: { server: ServerInfo; directAt: string; direct: ReactNode; links: { name: string; addr: string }[] }) {
   const { t, toast } = useApp();
-  // The list in the order the agent tries it; the proxy is one entry of it.
+  // Every way the panel has, in the order the agent tries them; the proxy is one entry of it (empty until typed).
   const [list, setList] = useState<RouteSpec[] | null>(null);
+  const [saved, setSaved] = useState("");
   const [domains, setDomains] = useState<Domain[]>([]);
-  // What is typed for the proxy (it goes into the list once it reads as a proxy).
-  const [proxy, setProxy] = useState("");
   const [checks, setChecks] = useState<RouteCheck[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -52,15 +64,17 @@ export function RoutesDialog({ server, onClose }: { server: ServerInfo; onClose:
       .routes(server.id)
       .then((r) => {
         if (!alive) return;
-        // Every way the panel has is listed: the ones the server's list does not have, off, after it.
+        // The ways the server's list does not have are shown too, off, after it.
         const have = r.list;
-        const more: RouteSpec[] = [
+        const all: RouteSpec[] = [
+          ...have,
           ...(have.some((x) => x.kind === "direct") ? [] : [{ kind: "direct", on: false } as RouteSpec]),
           ...r.domains.filter((d) => !have.some((x) => x.domain === d.id)).map((d) => ({ kind: d.kind, on: false, domain: d.id }) as RouteSpec),
+          ...(have.some((x) => x.kind === "proxy") ? [] : [{ kind: "proxy", on: false, proxy: "" } as RouteSpec]),
         ];
-        setList([...have, ...more]);
+        setList(all);
+        setSaved(JSON.stringify(kept(all)));
         setDomains(r.domains);
-        setProxy(have.find((x) => x.kind === "proxy")?.proxy ?? "");
       })
       .catch((e) => alive && setError(err(e)));
     return () => {
@@ -75,32 +89,12 @@ export function RoutesDialog({ server, onClose }: { server: ServerInfo; onClose:
     [next[i], next[i + by]] = [next[i + by], next[i]];
     setList(next);
   };
-  const toggle = (i: number) => list && setList(list.map((r, k) => (k === i ? { ...r, on: !r.on } : r)));
-  const typeProxy = (v: string) => {
-    setProxy(v);
-    if (!list) return;
-    const at = list.findIndex((x) => x.kind === "proxy");
-    if (!v.trim()) setList(list.filter((x) => x.kind !== "proxy"));
-    else if (proxyOk(v) && at >= 0) setList(list.map((x, k) => (k === at ? { ...x, proxy: v.trim() } : x)));
-    else if (proxyOk(v)) setList([...list, { kind: "proxy", on: true, proxy: v.trim() }]);
-  };
-  const proxyBad = !!proxy.trim() && !proxyOk(proxy);
+  const change = (i: number, to: Partial<RouteSpec>) => list && setList(list.map((r, k) => (k === i ? { ...r, ...to } : r)));
+  const proxyBad = (r: RouteSpec) => r.kind === "proxy" && (r.on || !!r.proxy?.trim()) && !proxyOk(r.proxy ?? "");
   const anyOn = !!list?.some((r) => r.on);
-
-  const save = async () => {
-    if (!list) return;
-    setBusy(true);
-    setError("");
-    try {
-      const r = await api.setRoutes(server.id, list);
-      if (r.sent) toast(t("route.saved", { name: server.name }), "ok");
-      else toast(t("route.savedLater", { name: server.name }));
-      onClose();
-    } catch (e) {
-      setError(err(e));
-    }
-    setBusy(false);
-  };
+  const dirty = !!list && JSON.stringify(kept(list)) !== saved;
+  // The panel dials this one (reverse): its agent uses the list once it dials the panel again.
+  const reverse = !!server.reverse;
 
   const check = async () => {
     setChecking(true);
@@ -113,73 +107,150 @@ export function RoutesDialog({ server, onClose }: { server: ServerInfo; onClose:
     setChecking(false);
   };
 
+  const save = async () => {
+    if (!list) return;
+    setBusy(true);
+    setError("");
+    let sent = false;
+    try {
+      const send = kept(list);
+      sent = (await api.setRoutes(server.id, send)).sent;
+      setSaved(JSON.stringify(send));
+      setChecks(null);
+      if (sent) toast(t("route.saved", { name: server.name }), "ok");
+      else toast(t("route.savedLater", { name: server.name }));
+    } catch (e) {
+      setError(err(e));
+    }
+    setBusy(false);
+    if (sent && !reverse) await check();
+  };
+
   // A way's last check: the agent names ways as `cloudflare (cdn.example.com)`, `proxy (127.0.0.1:1080)`, `direct`.
-  const shownChecks = checks ?? server.health?.route_checks ?? [];
-  const checkOf = (r: RouteSpec) => {
-    const label = r.domain ? `${r.kind} (${domains.find((d) => d.id === r.domain)?.name})` : r.proxy ? `proxy (${proxyAddr(r.proxy)})` : r.kind;
-    return shownChecks.find((c) => c.route === label);
+  const shownChecks = server.online ? (checks ?? server.health?.route_checks ?? []) : [];
+  const checkName = (r: RouteSpec) => (r.host ? `direct (${r.host})` : r.domain ? `${r.kind} (${domains.find((d) => d.id === r.domain)?.name})` : r.proxy ? `proxy (${proxyAddr(r.proxy)})` : r.kind);
+  const via = server.online && !reverse ? (server.health?.via ?? "") : "";
+
+  const linkOf = (r: RouteSpec) => links.find((l) => l.addr === r.host);
+  const moreLinks = followsAtOnce(server.version) && !reverse ? links.filter((l) => !list?.some((r) => r.host === l.addr)) : [];
+  // A way across a link goes right after the ones that are on: it is on itself.
+  const addLink = (addr: string) => {
+    if (!list) return;
+    const at = list.reduce((n, r, i) => (r.on ? i + 1 : n), 0);
+    setList([...list.slice(0, at), { kind: "direct", on: true, host: addr }, ...list.slice(at)]);
   };
 
   return (
-    <Dialog
-      title={t("route.title", { name: server.name })}
-      onClose={onClose}
-      footer={
-        <>
-          <button className="btn btn-ghost btn-sm" type="button" onClick={onClose}>
-            {t("cancel")}
-          </button>
-          <button className="btn btn-ghost btn-sm" type="button" disabled={!server.online || checking} onClick={() => void check()}>
-            <Icon name="refresh" size={16} />
-            {checking ? t("route.checking") : t("route.check")}
-          </button>
-          <button className="btn btn-primary btn-sm" type="button" disabled={!list || !anyOn || busy || proxyBad} onClick={() => void save()}>
-            {t("route.save")}
-          </button>
-        </>
-      }
-    >
-      <p className="muted small">{t("route.what")}</p>
-      {server.health?.via && <p className="small">{t("route.via", { via: viaLabel(t, server.health.via) })}</p>}
+    <div className="field">
+      <span className="label">{t("route.button")}</span>
+      <span className="help">{t("route.what")}</span>
       {!list && !error && <p className="muted small">{t("route.reading")}</p>}
       {list && (
         <ol className="route-list">
           {list.map((r, i) => {
-            const c = checkOf(r);
+            const label = checkName(r);
+            const c = r.on ? shownChecks.find((x) => x.route === label) : undefined;
+            const now = !!via && (via === label || via.startsWith(`${label}/`));
+            const domain = r.domain ? domains.find((d) => d.id === r.domain) : undefined;
+            const link = linkOf(r);
+            const name = r.kind === "proxy" ? t("route.proxy") : link ? link.name : routeName(t, r, domains);
             return (
-              <li key={`${r.kind}-${r.domain ?? ""}`} className={r.on ? "" : "off"}>
-                <label className="check">
-                  <input type="checkbox" checked={r.on} onChange={() => toggle(i)} />
-                  <span>{routeName(t, r, domains)}</span>
-                </label>
-                {c && (
-                  <span className={`small ${c.ok ? "ok" : "err"}`} title={c.error ?? ""}>
-                    {c.ok ? t("route.works", { ms: c.ms ?? 0 }) : t("route.fails")}
-                  </span>
+              <li key={`${r.kind}-${r.domain ?? r.host ?? ""}`} className={r.on ? "" : "off"} aria-current={now || undefined}>
+                <div className="route-row">
+                  <label className="check">
+                    <input type="checkbox" checked={r.on} onChange={() => change(i, { on: !r.on })} />
+                    <span>{name}</span>
+                  </label>
+                  {now && <span className="badge">{t("route.now")}</span>}
+                  {c && (
+                    <span className={`small ${c.ok ? "ok" : "err"}`} title={c.error ?? ""}>
+                      {c.ok ? t("route.works", { ms: c.ms ?? 0 }) : t("route.fails")}
+                    </span>
+                  )}
+                  <span className="grow" />
+                  <button className="btn btn-quiet btn-sm" type="button" aria-label={`${t("route.up")}: ${name}`} disabled={i === 0} onClick={() => move(i, -1)}>
+                    ↑
+                  </button>
+                  <button className="btn btn-quiet btn-sm" type="button" aria-label={`${t("route.down")}: ${name}`} disabled={i === list.length - 1} onClick={() => move(i, 1)}>
+                    ↓
+                  </button>
+                </div>
+                {r.host && (
+                  <div className="route-more">
+                    <span className="help">
+                      {t("route.linkAt")} <code dir="ltr">{r.host}</code>
+                    </span>
+                  </div>
                 )}
-                <span className="grow" />
-                <button className="btn btn-quiet btn-sm" type="button" aria-label={t("route.up")} disabled={i === 0} onClick={() => move(i, -1)}>
-                  ↑
-                </button>
-                <button className="btn btn-quiet btn-sm" type="button" aria-label={t("route.down")} disabled={i === list.length - 1} onClick={() => move(i, 1)}>
-                  ↓
-                </button>
+                {r.kind === "direct" && !r.host && (
+                  <div className="route-more">
+                    <span className="help">{directAt}</span>
+                    {direct}
+                  </div>
+                )}
+                {domain && (
+                  <div className="route-more">
+                    <span className="help">
+                      {t("route.cdnAt")} <code dir="ltr">{(domain.clean_ip || domain.name) + ":" + domain.port}</code>
+                    </span>
+                  </div>
+                )}
+                {r.kind === "proxy" && (r.on || !!r.proxy) && (
+                  <div className="route-more">
+                    <input
+                      className="text mono"
+                      dir="ltr"
+                      aria-label={t("route.proxy")}
+                      placeholder="socks5://127.0.0.1:10808"
+                      value={r.proxy ?? ""}
+                      onChange={(e) => change(i, { proxy: e.target.value })}
+                    />
+                    <span className="help">{t("route.proxyHelp")}</span>
+                    {proxyBad(r) && <span className="err">{t("route.proxyBad")}</span>}
+                  </div>
+                )}
               </li>
             );
           })}
         </ol>
       )}
-      {list && !anyOn && <p className="err small">{t("route.noneOn")}</p>}
-      {list && domains.length === 0 && <p className="help small">{t("route.noDomains")}</p>}
-      <div className="field">
-        <label htmlFor="route-proxy">{t("route.proxy")}</label>
-        <input className="text mono" id="route-proxy" dir="ltr" placeholder="socks5://127.0.0.1:10808" value={proxy} onChange={(e) => typeProxy(e.target.value)} />
-        <span className="help">{t("route.proxyHelp")}</span>
-        {proxyBad && <span className="err">{t("route.proxyBad")}</span>}
-      </div>
-      <p className="help small">{t("route.local")}</p>
-      {error && <p className="err small">{error}</p>}
-    </Dialog>
+      {list && moreLinks.length > 0 && (
+        <>
+          <span className="help">{t("route.addLink")}</span>
+          <div className="addr-picks" role="group" aria-label={t("route.addLink")}>
+            {moreLinks.map((l) => (
+              <button key={l.addr} type="button" className="addr-pick" onClick={() => addLink(l.addr)}>
+                <span>+ {l.name}</span>
+                <code dir="ltr">{l.addr}</code>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+      {list && !anyOn && <span className="err">{t("route.noneOn")}</span>}
+      {list && domains.length === 0 && <span className="help">{t("route.noDomains")}</span>}
+      {error && (
+        <span className="err" role="alert">
+          {error}
+        </span>
+      )}
+      {dirty && server.online && !followsAtOnce(server.version) && <span className="help">{t("route.oldAgent", { v: server.version ?? "?" })}</span>}
+      {list && (
+        <div className="route-acts">
+          <button className="btn btn-primary btn-sm" type="button" disabled={!dirty || !anyOn || busy || list.some(proxyBad)} onClick={() => void save()}>
+            {t("route.save")}
+          </button>
+          {!reverse && (
+            <button className="btn btn-ghost btn-sm" type="button" disabled={!server.online || checking || busy || dirty} onClick={() => void check()}>
+              <Icon name="refresh" size={16} />
+              {checking ? t("route.checking") : t("route.check")}
+            </button>
+          )}
+          {dirty && <span className="help">{t("route.unsaved")}</span>}
+        </div>
+      )}
+      {!server.online && <span className="help">{t("route.local")}</span>}
+    </div>
   );
 }
 

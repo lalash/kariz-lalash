@@ -1303,6 +1303,9 @@ label.sp-opt { display: inline-flex; align-items: center; gap: var(--sp-2); min-
 .join-way b { color: var(--text); font-size: var(--fs-sm); }
 .join-way span { grid-column: 1 / -1; font-size: var(--fs-xs); color: var(--text-2); line-height: 1.5; }
 .join-way:hover { border-color: var(--accent); }
+.join-way:disabled { opacity: 0.55; cursor: not-allowed; border-color: var(--line); }
+.join-way b { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); }
+.join-place { flex: none; min-width: 1.7em; padding: 0 0.35em; border-radius: 999px; background: var(--accent); color: var(--on-accent); font-style: normal; line-height: 1.7; text-align: center; }
 .join-way[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
 .join-way[aria-pressed="true"] svg { color: var(--accent); }
 .gre-panel-addr { font-family: var(--font-mono); color: var(--text); unicode-bidi: isolate; }
@@ -1414,7 +1417,7 @@ label.sp-opt { display: inline-flex; align-items: center; gap: var(--sp-2); min-
   color: var(--text-3);
 }
 .bench-link-offer p { margin: 0; }
-.bench-link-offer .err { grid-column: 1 / -1; }
+.bench-link-offer .err, .bench-link-offer .wide { grid-column: 1 / -1; }
 @media (max-width: 560px) {
   .bench-link-offer { grid-template-columns: auto minmax(0, 1fr); }
   .bench-link-offer .btn { grid-column: 1 / -1; justify-self: start; }
@@ -1714,13 +1717,20 @@ label.sp-opt { display: inline-flex; align-items: center; gap: var(--sp-2); min-
   .bench-chart .b-live, .bench-tbar.live i { animation: none; }
 }
 
-/* Ways to the panel: one row per way, in the order the agent tries them. */
-.route-list { list-style: none; margin: var(--sp-3) 0; padding: 0; display: grid; gap: var(--sp-1); counter-reset: way; }
-.route-list li { display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-2); counter-increment: way; }
-.route-list li::before { content: counter(way) "."; font-weight: 600; min-width: 1.5em; }
-.route-list li.off { opacity: 0.55; }
-.route-list li .grow { flex: 1; }
+/* Ways to the panel (Edit): one row per way, in the order the agent tries them, with what it dials under it. */
+.route-list { list-style: none; margin: var(--sp-2) 0 0; padding: 0; display: grid; gap: var(--sp-2); counter-reset: way; }
+.route-list li { display: grid; gap: var(--sp-1); min-width: 0; padding: var(--sp-2) var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-2); counter-increment: way; }
+.route-list li[aria-current] { border-color: var(--accent); }
+.route-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1) var(--sp-2); }
+.route-row::before { content: counter(way) "."; font-weight: 600; min-width: 1.5em; }
+.route-row .check { min-width: 0; overflow-wrap: anywhere; }
+.route-row .grow { flex: 1; }
+.route-list li.off .check span { color: var(--text-3); }
 .route-list .ok { color: var(--ok); }
 .route-list .err { color: var(--danger); }
+.route-more { display: grid; gap: var(--sp-1); min-width: 0; padding-inline-start: calc(1.5em + var(--sp-2)); }
+.route-open { display: inline-flex; align-items: center; gap: 6px; justify-self: start; font-size: var(--fs-sm); color: var(--accent); }
+.route-direct { display: grid; min-width: 0; margin-top: var(--sp-2); padding-top: var(--sp-3); border-top: var(--hairline) solid var(--line); }
+.route-acts { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin-top: var(--sp-2); }
 /* Settings, Domains: the form for a new one. */
 .dom-add { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: var(--sp-2); align-items: end; margin-top: var(--sp-3); }

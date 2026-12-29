@@ -45,3 +45,25 @@ test("the agents port can be set for a server added over a GRE or VXLAN link", a
     await port.fill("");
   }
 });
+
+// More than one way at once: each card adds its way after the others, and the order can be changed.
+test("a server can be added with several ways to the panel, in an order", async ({ page }) => {
+  await signIn(page);
+  await goTo(page, "servers");
+  await page.locator(".page-band .btn-primary").click();
+  const dialog = page.getByRole("dialog");
+  const rows = dialog.locator(".route-list li");
+  const make = dialog.getByRole("button", { name: /Make a join code/i });
+  await expect(rows).toHaveText([/Direct \(internet\)/]);
+  await dialog.locator(".join-way", { hasText: /Through a proxy/ }).click();
+  await expect(rows).toHaveText([/Direct \(internet\)/, /Proxy/]);
+  await expect(make).toBeDisabled();
+  await dialog.locator("#add-proxy").fill("socks5://127.0.0.1:10808");
+  await dialog.getByRole("button", { name: /^Earlier: Proxy/ }).click();
+  await expect(rows).toHaveText([/Proxy/, /Direct \(internet\)/]);
+  await make.click();
+  const shown = await page.locator("pre.code").first().innerText();
+  const code = /kz1_([A-Za-z0-9_-]+)/.exec(shown)?.[1] ?? "";
+  const ways = JSON.parse(Buffer.from(code, "base64url").toString("utf8")).r as { kind: string }[];
+  expect(ways.map((w) => w.kind)).toEqual(["proxy", "direct"]);
+});

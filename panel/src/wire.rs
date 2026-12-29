@@ -706,6 +706,9 @@ pub struct Route {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
     /// A CDN: what to dial, `host:port` (the domain or one of the CDN's IPs, and its port).
+    /// Direct: another address of the panel than the one in the agent's settings, without a
+    /// port (its end of a private link, say): that of the settings is dialed there. Since
+    /// 2.9.3.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addr: Option<String>,
     /// A proxy: `socks5://[user:password@]host:port`.
@@ -726,6 +729,9 @@ impl Route {
     /// What it is called in logs and on the panel: `cloudflare (cdn.example.com)`. A
     /// proxy is named by its address, never its password.
     pub fn label(&self) -> String {
+        if let (RouteKind::Direct, Some(a)) = (self.kind, &self.addr) {
+            return format!("{} ({a})", self.kind.name());
+        }
         match (&self.domain, &self.proxy) {
             (Some(d), _) => format!("{} ({d})", self.kind.name()),
             (None, Some(p)) => match kariz::transport::socks::Socks5::parse(p) {
@@ -740,7 +746,9 @@ impl Route {
     pub fn valid(&self) -> bool {
         match self.kind {
             RouteKind::Direct => {
-                self.domain.is_none() && self.addr.is_none() && self.proxy.is_none()
+                self.domain.is_none()
+                    && self.proxy.is_none()
+                    && self.addr.as_deref().map_or(true, crate::join::valid_host)
             }
             RouteKind::Cloudflare | RouteKind::Arvan => {
                 self.proxy.is_none()

@@ -63,9 +63,8 @@ test("the dialogs pass axe and keep the keyboard inside", async ({ page }) => {
   await expect(page.locator(".dialog")).toBeVisible();
   await scan(page, "the add-server dialog", ".dialog");
   // the ways, in their order: internet, Cloudflare, ArvanCloud, a proxy, GRE, VXLAN, reverse
-  await page.locator(".join-way").nth(1).click();
-  await expect(page.locator("#add-host2")).toBeVisible();
-  await scan(page, "the add-server dialog, through Cloudflare", ".dialog");
+  // (the panel has no domain, so the two CDNs cannot be picked)
+  await expect(page.locator(".join-way").nth(1)).toBeDisabled();
   await page.locator(".join-way").nth(3).click();
   await expect(page.locator("#add-proxy")).toBeVisible();
   await scan(page, "the add-server dialog, through a proxy", ".dialog");

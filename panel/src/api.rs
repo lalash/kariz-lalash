@@ -499,6 +499,65 @@ struct JoinBody {
     domain: Option<String>,
     #[serde(default)]
     proxy: Option<String>,
+    /// The ways the agent is to have, in the order it tries them, instead of `route`: these
+    /// and no others.
+    #[serde(default)]
+    ways: Option<Vec<WayBody>>,
+    /// With a `link` way: the private link to make for it.
+    #[serde(default)]
+    gre: Option<GreBody>,
+}
+
+/// One way of [`JoinBody::ways`]: `direct` (the panel's address, `host`), `link` (across the
+/// private link the panel makes for the server), `cloudflare` or `arvan` (with `domain`) or
+/// `proxy` (with `proxy`).
+#[derive(Deserialize)]
+struct WayBody {
+    way: String,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
+    proxy: Option<String>,
+}
+
+/// A way asked for by name, as a server's list keeps it.
+fn asked_way(
+    state: &AppState,
+    way: Option<&str>,
+    domain: Option<&str>,
+    proxy: Option<&str>,
+) -> Result<crate::routes::RouteSpec, Response> {
+    use crate::routes::RouteSpec;
+    use crate::wire::RouteKind;
+    let bad = || error(StatusCode::BAD_REQUEST, "bad_route");
+    match way.map(str::trim) {
+        None | Some("") | Some("direct") => Ok(RouteSpec::direct()),
+        Some(k @ ("cloudflare" | "arvan")) => {
+            let kind = if k == "cloudflare" {
+                RouteKind::Cloudflare
+            } else {
+                RouteKind::Arvan
+            };
+            match domain.map(|id| state.hub.routes.domain(id)) {
+                Some(Ok(d)) if d.kind == kind => Ok(RouteSpec {
+                    kind,
+                    domain: Some(d.id),
+                    ..RouteSpec::direct()
+                }),
+                _ => Err(bad()),
+            }
+        }
+        Some("proxy") => proxy
+            .map(str::trim)
+            .filter(|p| kariz::transport::socks::Socks5::parse(p).is_some())
+            .map(|p| RouteSpec {
+                kind: RouteKind::Proxy,
+                proxy: Some(p.to_owned()),
+                ..RouteSpec::direct()
+            })
+            .ok_or_else(|| error(StatusCode::BAD_REQUEST, "bad_proxy")),
+        Some(_) => Err(bad()),
+    }
 }
 
 /// The first route a join asks for, and the list it makes; none when it is the panel's
@@ -507,48 +566,21 @@ fn join_routes(
     state: &AppState,
     body: &JoinBody,
 ) -> Result<Option<Vec<crate::routes::RouteSpec>>, Response> {
-    use crate::routes::RouteSpec;
     use crate::wire::RouteKind;
-    let bad = || error(StatusCode::BAD_REQUEST, "bad_route");
-    let first = match body.route.as_deref().map(str::trim) {
-        None | Some("") | Some("direct") => RouteSpec::direct(),
-        Some(k @ ("cloudflare" | "arvan")) => {
-            let kind = if k == "cloudflare" {
-                RouteKind::Cloudflare
-            } else {
-                RouteKind::Arvan
-            };
-            let Some(id) = body.domain.as_deref() else {
-                return Err(bad());
-            };
-            match state.hub.routes.domain(id) {
-                Ok(d) if d.kind == kind => RouteSpec {
-                    kind,
-                    on: true,
-                    domain: Some(d.id),
-                    proxy: None,
-                },
-                _ => return Err(bad()),
-            }
-        }
-        Some("proxy") => {
-            let Some(p) = body
-                .proxy
-                .as_deref()
-                .map(str::trim)
-                .filter(|p| kariz::transport::socks::Socks5::parse(p).is_some())
-            else {
-                return Err(error(StatusCode::BAD_REQUEST, "bad_proxy"));
-            };
-            RouteSpec {
-                kind: RouteKind::Proxy,
-                on: true,
-                domain: None,
-                proxy: Some(p.to_owned()),
-            }
-        }
-        Some(_) => return Err(bad()),
-    };
+    if let Some(ways) = &body.ways {
+        let list = ways
+            .iter()
+            .map(|w| asked_way(state, Some(&w.way), w.domain.as_deref(), w.proxy.as_deref()))
+            .collect::<Result<Vec<_>, _>>()?;
+        state.hub.routes.check_list(&list).map_err(route_error)?;
+        return Ok(Some(list));
+    }
+    let first = asked_way(
+        state,
+        body.route.as_deref(),
+        body.domain.as_deref(),
+        body.proxy.as_deref(),
+    )?;
     let list = state
         .hub
         .routes
@@ -769,6 +801,10 @@ async fn join_code(
     } else {
         host.to_owned()
     };
+    if let Some(gre) = &body.gre {
+        let by = (format!("session {}", me.id), ip_of(&peer));
+        return join_ways(&state, by, &body, gre, &host, port).await;
+    }
     let routes = match join_routes(&state, &body) {
         Ok(r) => r,
         Err(response) => return response,
@@ -833,6 +869,82 @@ async fn join_code(
             )
         }
         Err(e) => internal(e),
+    }
+}
+
+/// *Add server* with a private link among its ways: the link is made, and the code carries
+/// the server's end of it with every way, in order. `by`: who asked, and from where.
+async fn join_ways(
+    state: &AppState,
+    by: (String, String),
+    body: &JoinBody,
+    gre: &GreBody,
+    host: &str,
+    port: u16,
+) -> Response {
+    let asked = body.ways.as_deref().unwrap_or_default();
+    if asked.iter().filter(|w| w.way == "link").count() != 1 {
+        return error(StatusCode::BAD_REQUEST, "bad_route");
+    }
+    let mut ways = Vec::new();
+    for w in asked {
+        ways.push(if w.way == "link" {
+            None
+        } else {
+            match asked_way(state, Some(&w.way), w.domain.as_deref(), w.proxy.as_deref()) {
+                Ok(spec) => Some(spec),
+                Err(response) => return response,
+            }
+        });
+    }
+    let Ok(kind) = asked_kind(gre.kind.as_deref()) else {
+        return error(StatusCode::BAD_REQUEST, "bad_input");
+    };
+    // The panel's own address is dialed directly, and through a proxy.
+    let dialed = asked.iter().any(|w| w.way == "direct" || w.way == "proxy");
+    let made = state
+        .hub
+        .create_link_join_ways(
+            body.name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty()),
+            gre.ip.trim(),
+            gre.network(),
+            kind,
+            body.transport
+                .as_deref()
+                .map(str::trim)
+                .filter(|x| !x.is_empty() && *x != "auto"),
+            crate::hub::GreWay::Dial {
+                agent_port: port,
+                own: body.port,
+            },
+            dialed.then_some(host),
+            &ways,
+        )
+        .await;
+    match made {
+        Ok(made) => {
+            let order: Vec<&str> = asked.iter().map(|w| w.way.as_str()).collect();
+            audit(
+                state,
+                &by.0,
+                &by.1,
+                &format!(
+                    "added server {} ({}) with a private network link from {}; its ways to the panel: {}",
+                    made.name,
+                    made.id,
+                    gre.ip.trim(),
+                    order.join(", ")
+                ),
+            );
+            gre_made(&made)
+        }
+        Err(e) => match format!("{e:#}").as_str() {
+            "bad_route" | "no_route" => route_error(e),
+            _ => gre_failed(&e),
+        },
     }
 }
 

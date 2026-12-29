@@ -1,5 +1,35 @@
 # Changelog
 
+## 2.9.3 - 2026-12-29
+
+A server can be added with several ways to the panel, in an order; the ways are part of its Edit
+form, and a new list is used at once. Update the panel, then the agents.
+
+- **Add server takes more than one way.** The cards (internet, Cloudflare, ArvanCloud, a proxy, a
+  GRE or VXLAN link) can be picked together; the number on each is its place in the order, which
+  can be changed. The new server's agent gets exactly those ways. The panel's domains are picked
+  from the start, as they were tried before. The panel connecting to the server still goes alone.
+- **A private link can be one of the ways.** The agent can reach the panel at its address on a
+  private link as well as at its public one: from *Add server*, or added in the Edit form for a
+  server that has links already. The agent needs 2.9.3.
+- **One form for how a server reaches the panel.** *Edit and connection* (Servers) now has the list
+  of ways (direct, Cloudflare, ArvanCloud, a proxy) with their order, a check of each and the one
+  the link came by. The panel's address, port and protocol are under the direct way, which they
+  belong to; only changing those needs a new code. The separate *Ways to the panel* dialog is gone.
+- **Fixed: a new list of ways was used only after the agent restarted.** A running agent now follows
+  the list the panel sends within seconds: it moves to a way put above its current one as soon as
+  that one gets through. When its current way is taken off the list, it stays on it until another
+  one works, so a list of blocked ways does not cut the server off.
+- **Fixed: a server that kept dropping never used its next way.** On a network that lets the link
+  in and stalls it after half a minute, every new link worked at first, so the agent stayed on that
+  way and the server went offline again and again with a working way (Cloudflare, for example) next
+  in its list. After three links in a row that lasted under three minutes the agent now takes the
+  next way, and leaves the bad one alone for 15 minutes (longer each time, up to two hours) before
+  it moves back. The agent needs 2.9.3.
+- **The benchmark's link button gets past a blocked GRE.** *Make a link and test* tries GRE, then
+  FOU, then NeoObfs, and says which it was made with. The error of a blocked GRE link now says that
+  a block on the way cannot be opened on the servers, and what to use instead.
+
 ## 2.9.2 - 2026-12-25
 
 The web panel installs on a server that is already busy with other tunnels or proxies.

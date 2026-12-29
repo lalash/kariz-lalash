@@ -64,6 +64,10 @@ pub struct RouteSpec {
     /// A proxy route: `socks5://[user:password@]host:port`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
+    /// A direct route to another address of the panel than the one the agent joined with
+    /// (its end of a private link to the server): an IP address or a name, without a port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 impl RouteSpec {
@@ -73,6 +77,15 @@ impl RouteSpec {
             on: true,
             domain: None,
             proxy: None,
+            host: None,
+        }
+    }
+
+    /// The panel at `host`, directly.
+    pub fn direct_to(host: &str) -> Self {
+        Self {
+            host: Some(host.to_owned()),
+            ..Self::direct()
         }
     }
 }
@@ -289,7 +302,11 @@ impl Routes {
         let mut seen = HashSet::new();
         for r in list {
             let ok = match r.kind {
-                RouteKind::Direct => r.domain.is_none() && r.proxy.is_none(),
+                RouteKind::Direct => {
+                    r.domain.is_none()
+                        && r.proxy.is_none()
+                        && r.host.as_deref().map_or(true, crate::join::valid_host)
+                }
                 RouteKind::Cloudflare | RouteKind::Arvan => {
                     r.proxy.is_none()
                         && r.domain.as_deref().is_some_and(|id| {
@@ -303,7 +320,8 @@ impl Routes {
                             .is_some_and(|p| kariz::transport::socks::Socks5::parse(p).is_some())
                 }
             };
-            let key = (r.kind, r.domain.clone(), r.proxy.clone());
+            let ok = ok && (r.kind == RouteKind::Direct || r.host.is_none());
+            let key = (r.kind, r.domain.clone(), r.proxy.clone(), r.host.clone());
             if !ok || !seen.insert(key) {
                 bail!("bad_route");
             }
@@ -337,7 +355,7 @@ impl Routes {
                     kind: d.kind,
                     on: true,
                     domain: Some(d.id),
-                    proxy: None,
+                    ..RouteSpec::direct()
                 });
             }
         }
@@ -346,8 +364,8 @@ impl Routes {
                 out.push(RouteSpec {
                     kind: RouteKind::Proxy,
                     on: true,
-                    domain: None,
                     proxy: Some(p.to_owned()),
+                    ..RouteSpec::direct()
                 });
             }
         }
@@ -361,7 +379,10 @@ impl Routes {
         let mut out = Vec::new();
         for r in list.iter().filter(|r| r.on) {
             match r.kind {
-                RouteKind::Direct => out.push(Route::direct()),
+                RouteKind::Direct => out.push(Route {
+                    addr: r.host.clone(),
+                    ..Route::direct()
+                }),
                 RouteKind::Cloudflare | RouteKind::Arvan => {
                     let Some(d) = r
                         .domain
@@ -454,7 +475,7 @@ mod tests {
             kind: RouteKind::Cloudflare,
             on: true,
             domain: Some(cf.id.clone()),
-            proxy: None,
+            ..RouteSpec::direct()
         };
         let list = r
             .default_list(Some(first), Some("socks5://127.0.0.1:1080"))
@@ -496,9 +517,24 @@ mod tests {
             kind: RouteKind::Arvan,
             on: true,
             domain: Some(cf.id.clone()),
-            proxy: None,
+            ..RouteSpec::direct()
         };
         assert_eq!(why(&[wrong]), "bad_route");
+        // The panel at another address of its own, beside the one the agent joined with.
+        let two = [RouteSpec::direct_to("10.77.0.2"), RouteSpec::direct()];
+        r.check_list(&two).unwrap();
+        let agent = r.for_agent(&two).unwrap();
+        assert_eq!(agent[0].label(), "direct (10.77.0.2)");
+        assert_eq!(agent[1], Route::direct());
+        assert!(agent.iter().all(Route::valid));
+        assert_eq!(why(&[RouteSpec::direct_to("no host")]), "bad_route");
+        assert_eq!(
+            why(&[
+                RouteSpec::direct_to("10.77.0.2"),
+                RouteSpec::direct_to("10.77.0.2")
+            ]),
+            "bad_route"
+        );
         // Deleting a domain takes it out of every list.
         assert_eq!(r.delete_domain(&ar.id).unwrap(), vec!["s1".to_owned()]);
         assert!(r

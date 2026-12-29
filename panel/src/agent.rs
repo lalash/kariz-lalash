@@ -187,6 +187,8 @@ pub struct Agent {
     checks: Mutex<Vec<(crate::wire::RouteCheck, std::time::Instant)>>,
     /// Whether the routes' checks ([`Agent::check_routes_every`]) run.
     checking: std::sync::atomic::AtomicBool,
+    /// Told when the panel sent another list of routes, so the running link follows it.
+    rerouted: tokio::sync::Notify,
 }
 
 impl Agent {
@@ -259,6 +261,7 @@ impl Agent {
             via: Mutex::new(None),
             checks: Mutex::default(),
             checking: std::sync::atomic::AtomicBool::new(false),
+            rerouted: tokio::sync::Notify::new(),
         })
     }
 
@@ -518,9 +521,10 @@ impl Agent {
                     next.routes = routes;
                     let saved = next.save(&self.path).map(|()| *c = next);
                     // A new list starts from its top next time, not from the way that got
-                    // through last.
+                    // through last, and the running link follows it now.
                     if saved.is_ok() && changed {
                         let _ = std::fs::remove_file(self.path.with_file_name(TRANSPORT_FILE));
+                        self.rerouted.notify_one();
                     }
                     saved
                 } else {
@@ -755,8 +759,8 @@ impl Agent {
         if let Some(listen) = c.listen.clone() {
             return self.listen_for_panel(&listen).await;
         }
-        let attempts = attempts(&c)?;
-        if attempts.is_empty() {
+        let mut ways = attempts(&c)?;
+        if ways.is_empty() {
             bail!(
                 "unknown transport {:?} in the agent's settings",
                 c.transport.unwrap_or_default()
@@ -768,7 +772,7 @@ impl Agent {
         let chosen = self.path.with_file_name(TRANSPORT_FILE);
         let saved = std::fs::read_to_string(&chosen).unwrap_or_default();
         let saved = saved.trim();
-        let mut at = attempts
+        let mut at = ways
             .iter()
             .position(|a| a.label == saved || a.label == format!("direct/{saved}"))
             .unwrap_or(0);
@@ -777,9 +781,22 @@ impl Agent {
         // quickly.
         let mut last_good: Option<usize> = None;
         let mut misses = 0u32;
+        // Ways that get through but do not hold (the link stalls after half a minute, again
+        // and again) are left too, and rest before the agent moves back to them.
+        let mut steady = Steadiness::default();
         let mut backoff = Duration::from_secs(1);
         loop {
-            let attempt = attempts[at].clone();
+            // The list may have changed since the last try (the panel sends a new one).
+            if let Ok(now) = attempts(&self.config()) {
+                if !now.is_empty() && now != ways {
+                    let moved = |i: usize| now.iter().position(|a| a.same_way(&ways[i]));
+                    last_good = last_good.and_then(moved);
+                    at = moved(at).unwrap_or(0);
+                    ways = now;
+                    misses = 0;
+                }
+            }
+            let attempt = ways[at].clone();
             let dialer = attempt.dialer(&c.link_token)?;
             match dialer.connect(Side::Server).await {
                 Ok(session) => {
@@ -789,15 +806,12 @@ impl Agent {
                     let started = std::time::Instant::now();
                     // Ways before this one in the list: while one is down, this link is a
                     // fallback, and the agent moves back as soon as one gets through.
-                    let better: Vec<Attempt> = attempts
-                        .iter()
-                        .filter(|a| a.route < attempt.route)
-                        .cloned()
-                        .collect();
+                    let mut better = better_than(&ways, &attempt);
+                    let mut wait = BETTER_EVERY;
                     let first = at == 0;
                     // A direct way is kept as its transport's name alone, as an agent before
                     // routes kept it (so either reads the other's).
-                    let remember = if attempt.def.kind == crate::wire::RouteKind::Direct {
+                    let remember = if attempt.def == crate::wire::Route::direct() {
                         attempt.kind.name().to_owned()
                     } else {
                         attempt.label.clone()
@@ -808,19 +822,46 @@ impl Agent {
                             let _ = std::fs::write(&chosen, &remember);
                         }
                     });
-                    let (asked, why) = if better.is_empty() {
-                        served.await
-                    } else {
+                    tokio::pin!(served);
+                    let ended = loop {
                         tokio::select! {
-                            done = served => done,
-                            back = self.find_better(&better) => {
-                                self.set_via(None);
-                                info!(via = %back.label, "a way earlier in the list gets through again; moving back to it");
-                                at = attempts.iter().position(|a| a.label == back.label).unwrap_or(0);
-                                misses = 0;
-                                backoff = Duration::from_secs(1);
-                                continue;
+                            done = &mut served => break Ok(done),
+                            back = self.find_better(&better, wait, &steady), if !better.is_empty() => {
+                                break Err(back);
                             }
+                            // Another list: the ways before this link's in it are tried at
+                            // once. When its own way is not in it any more, the link stays
+                            // until one that is gets through, so a list whose ways are all
+                            // blocked never cuts the server off.
+                            () = self.rerouted.notified() => {
+                                if let Ok(now) = attempts(&self.config()) {
+                                    // Someone chose this order just now: no way rests.
+                                    steady.forget();
+                                    better = better_than(&now, &attempt);
+                                    wait = REROUTE_WAIT;
+                                    info!(
+                                        ways = now.len(),
+                                        before = better.len(),
+                                        "the panel sent another list of ways to it"
+                                    );
+                                }
+                            }
+                        }
+                    };
+                    let (asked, why) = match ended {
+                        Ok(done) => done,
+                        Err(back) => {
+                            self.set_via(None);
+                            info!(via = %back.label, "a way earlier in the list gets through; moving to it");
+                            // The list as it is now: `back` may be from a new one.
+                            if let Ok(now) = attempts(&self.config()) {
+                                ways = now;
+                            }
+                            at = ways.iter().position(|a| a.same_way(&back)).unwrap_or(0);
+                            last_good = None;
+                            misses = 0;
+                            backoff = Duration::from_secs(1);
+                            continue;
                         }
                     };
                     self.set_via(None);
@@ -845,8 +886,22 @@ impl Agent {
                             );
                         }
                     }
-                    if started.elapsed() < Duration::from_secs(2) {
+                    let lasted = started.elapsed();
+                    if lasted < Duration::from_secs(2) {
                         tokio::time::sleep(backoff).await;
+                    }
+                    if ways.len() > 1 {
+                        let now = std::time::Instant::now();
+                        if let Some(rest) = steady.ended(&attempt, lasted, now) {
+                            warn!(
+                                via = %attempt.label,
+                                links = SHORT_LINKS,
+                                rest_minutes = rest.as_secs() / 60,
+                                "this way gets through but its links do not last; leaving it for a while"
+                            );
+                            last_good = None;
+                            misses = 1;
+                        }
                     }
                 }
                 Err(e) => {
@@ -864,18 +919,18 @@ impl Agent {
             } else {
                 1
             };
-            if misses >= needed && attempts.len() > 1 {
+            if misses >= needed && ways.len() > 1 {
                 misses = 0;
-                at = (at + 1) % attempts.len();
+                at = (at + 1) % ways.len();
                 backoff = Duration::from_secs(1);
-                info!(via = %attempts[at].label, "trying another way to the panel");
+                info!(via = %ways[at].label, "trying another way to the panel");
             }
         }
     }
 }
 
 /// One way to try the panel: a route, and the link transport over it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct Attempt {
     /// Its route's place in the list.
     route: usize,
@@ -888,6 +943,11 @@ struct Attempt {
 }
 
 impl Attempt {
+    /// The same way, wherever it stands in its list.
+    fn same_way(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.addr == other.addr && self.def == other.def
+    }
+
     fn dialer(&self, token: &str) -> Result<kariz::link::Dialer> {
         use crate::wire::RouteKind;
         Ok(match self.def.kind {
@@ -916,15 +976,19 @@ fn attempts(c: &AgentConfig) -> Result<Vec<Attempt>> {
     for (i, r) in c.routes().into_iter().enumerate() {
         match r.kind {
             RouteKind::Direct => {
+                let panel = match &r.addr {
+                    Some(host) => at_host(&c.panel, host),
+                    None => c.panel.clone(),
+                };
                 for kind in kariz::link::LINK_TRANSPORTS
                     .into_iter()
                     .filter(|k| !matches!(c.transport.as_deref(), Some(t) if t != k.name()))
                 {
                     out.push(Attempt {
                         route: i,
-                        label: format!("direct/{}", kind.name()),
+                        label: format!("{}/{}", r.label(), kind.name()),
                         kind,
-                        addr: kariz::link::address_for(&c.panel, kind)?,
+                        addr: kariz::link::address_for(&panel, kind)?,
                         def: r.clone(),
                     });
                 }
@@ -950,6 +1014,26 @@ fn attempts(c: &AgentConfig) -> Result<Vec<Attempt>> {
         }
     }
     Ok(out)
+}
+
+/// `panel` (`host:port`) with another host: the same port there.
+fn at_host(panel: &str, host: &str) -> String {
+    let port = panel.rsplit_once(':').map_or("", |(_, p)| p);
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// The ways of `list` whose route comes before that of `way`: all of them when `way` is not
+/// in it (any more).
+fn better_than(list: &[Attempt], way: &Attempt) -> Vec<Attempt> {
+    let place = list
+        .iter()
+        .find(|a| a.same_way(way))
+        .map_or(usize::MAX, |a| a.route);
+    list.iter().filter(|a| a.route < place).cloned().collect()
 }
 
 /// Whether the panel can be reached this way: a link is set up and the panel's hello is
@@ -989,6 +1073,8 @@ async fn probe(c: AgentConfig, attempt: Attempt) -> Result<Duration> {
 
 /// How often a fallback link looks for a way earlier in the list again.
 const BETTER_EVERY: Duration = Duration::from_secs(300);
+/// How soon it looks after the panel sent another list (its answer goes out first).
+const REROUTE_WAIT: Duration = Duration::from_secs(1);
 /// How often every route is checked, and the first time after the agent starts.
 const CHECK_EVERY: Duration = Duration::from_secs(3600);
 const FIRST_CHECK: Duration = Duration::from_secs(120);
@@ -1093,11 +1179,23 @@ impl Agent {
     }
 
     /// Waits until one of `better` (ways earlier in the list than the link's) gets through
-    /// again, trying them every [`BETTER_EVERY`]; returns it.
-    async fn find_better(&self, better: &[Attempt]) -> Attempt {
+    /// again, trying them after `first` and then every [`BETTER_EVERY`]; returns it. A way
+    /// that is resting (its links did not last) is not tried: it would get through, and
+    /// stall again.
+    async fn find_better(
+        &self,
+        better: &[Attempt],
+        first: Duration,
+        steady: &Steadiness,
+    ) -> Attempt {
+        let mut wait = first;
         loop {
-            tokio::time::sleep(BETTER_EVERY).await;
+            tokio::time::sleep(wait).await;
+            wait = BETTER_EVERY;
             for a in better {
+                if steady.rests(a, std::time::Instant::now()) {
+                    continue;
+                }
                 if self.probe(a).await.is_ok() {
                     return a.clone();
                 }
@@ -1213,6 +1311,80 @@ const GOOD_LINK: u32 = 3;
 const QUIET_LINK: Duration = Duration::from_secs(20);
 /// Failed links in a row before the agent tries the next transport.
 const MISSES_BEFORE_SWITCH: u32 = 2;
+/// A link that lasted this long held. A filter that lets a connection in and stalls it does
+/// so well before.
+const STEADY_LINK: Duration = Duration::from_secs(180);
+/// Links in a row on one way that did not last this long, before the agent leaves it.
+const SHORT_LINKS: u32 = 3;
+/// How long such a way rests before the agent moves back to it: at first, and at most (it
+/// doubles each time the way is left again without having held).
+const FIRST_REST: Duration = Duration::from_secs(15 * 60);
+const LONGEST_REST: Duration = Duration::from_secs(2 * 3600);
+
+/// Which ways hold a link. A way whose links get through and stall soon after looks fine
+/// each time it connects, so counting failures alone would keep the agent on it for ever,
+/// dropping out every half a minute with a working way next in its list.
+#[derive(Debug, Default)]
+struct Steadiness {
+    /// The way of the last links, and how many of them in a row were short.
+    short: Option<(Attempt, u32)>,
+    resting: Vec<Rest>,
+}
+
+#[derive(Debug)]
+struct Rest {
+    way: Attempt,
+    until: std::time::Instant,
+    long: Duration,
+}
+
+impl Steadiness {
+    /// A link by `way` ended after `lasted`. Returns how long the way rests, when it is to
+    /// be left now.
+    fn ended(
+        &mut self,
+        way: &Attempt,
+        lasted: Duration,
+        now: std::time::Instant,
+    ) -> Option<Duration> {
+        if lasted >= STEADY_LINK {
+            self.short = None;
+            self.resting.retain(|r| !r.way.same_way(way));
+            return None;
+        }
+        let before = match &self.short {
+            Some((w, n)) if w.same_way(way) => *n,
+            _ => 0,
+        };
+        if before + 1 < SHORT_LINKS {
+            self.short = Some((way.clone(), before + 1));
+            return None;
+        }
+        self.short = None;
+        if let Some(r) = self.resting.iter_mut().find(|r| r.way.same_way(way)) {
+            r.long = (r.long * 2).min(LONGEST_REST);
+            r.until = now + r.long;
+            return Some(r.long);
+        }
+        self.resting.push(Rest {
+            way: way.clone(),
+            until: now + FIRST_REST,
+            long: FIRST_REST,
+        });
+        Some(FIRST_REST)
+    }
+
+    /// Whether `way` is left alone at `now`.
+    fn rests(&self, way: &Attempt, now: std::time::Instant) -> bool {
+        self.resting
+            .iter()
+            .any(|r| r.way.same_way(way) && now < r.until)
+    }
+
+    fn forget(&mut self) {
+        *self = Self::default();
+    }
+}
 
 fn to_json<T: Serialize>(value: &T) -> Vec<u8> {
     serde_json::to_vec(value).unwrap_or_default()
@@ -1263,6 +1435,48 @@ mod tests {
 
     fn key() -> String {
         "ab".repeat(32)
+    }
+
+    #[test]
+    fn a_way_whose_links_do_not_last_is_left_and_rests_longer_each_time() {
+        let way = |addr: &str| Attempt {
+            route: 0,
+            label: addr.to_owned(),
+            kind: kariz::config::TransportKind::Tcpmux,
+            addr: addr.to_owned(),
+            def: crate::wire::Route::direct(),
+        };
+        let (a, b) = (way("192.0.2.1:1"), way("192.0.2.2:1"));
+        let half_a_minute = Duration::from_secs(30);
+        let now = std::time::Instant::now();
+        let mut s = Steadiness::default();
+        assert_eq!(s.ended(&a, half_a_minute, now), None);
+        assert_eq!(s.ended(&a, half_a_minute, now), None);
+        // A link that held, or one by another way, starts the count again.
+        assert_eq!(s.ended(&a, STEADY_LINK, now), None);
+        assert_eq!(s.ended(&a, half_a_minute, now), None);
+        assert_eq!(s.ended(&a, half_a_minute, now), None);
+        assert_eq!(s.ended(&b, half_a_minute, now), None);
+        assert_eq!(s.ended(&a, half_a_minute, now), None);
+        assert_eq!(s.ended(&a, half_a_minute, now), None);
+        assert!(!s.rests(&a, now));
+        assert_eq!(s.ended(&a, half_a_minute, now), Some(FIRST_REST));
+        assert!(s.rests(&a, now) && !s.rests(&b, now));
+        // Rested: it is tried again, and rests twice as long when it still does not hold.
+        let later = now + FIRST_REST;
+        assert!(!s.rests(&a, later));
+        for _ in 1..SHORT_LINKS {
+            assert_eq!(s.ended(&a, half_a_minute, later), None);
+        }
+        assert_eq!(s.ended(&a, half_a_minute, later), Some(FIRST_REST * 2));
+        assert!(s.rests(&a, later + FIRST_REST));
+        for _ in 0..SHORT_LINKS * 10 {
+            s.ended(&a, half_a_minute, later);
+        }
+        assert!(!s.rests(&a, later + LONGEST_REST), "never longer than that");
+        // One link that held: it is trusted again.
+        s.ended(&a, STEADY_LINK, later);
+        assert!(!s.rests(&a, later));
     }
 
     #[test]

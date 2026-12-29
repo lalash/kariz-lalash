@@ -232,6 +232,7 @@ An agent can reach the panel by more than one way, and falls back from one to th
 | Way | What the agent does |
 |---|---|
 | **Direct** | Dials the panel's address, over tcpmux, kcp, wss and quic in turn (as before) |
+| **Private link** | The same, at the panel's address on a private link between the two servers (since 2.9.3) |
 | **Cloudflare** | `wss` to one of the panel's Cloudflare domains (orange cloud) |
 | **ArvanCloud** | `wss` to one of the panel's ArvanCloud domains (cloud on) |
 | **Proxy** | tcpmux, then wss, through a SOCKS5 proxy the server has (`socks5://[user:password@]host:port`) |
@@ -243,14 +244,19 @@ An agent can reach the panel by more than one way, and falls back from one to th
    Let's Encrypt certificate for the domain (port 80 must reach the server through the CDN): the
    listener serves it for that name by itself. In Cloudflare set SSL/TLS to *Full*, and to *Full
    (strict)* once the domain has a certificate.
-2. **Add server:** *Through Cloudflare*, *Through ArvanCloud* or *Through a proxy* make the new
-   server try that way first; the panel's address and its other domains follow as fallbacks.
-3. **Servers, Ways to the panel:** each server's list: the order (↑ ↓), which ways are on, its
+2. **Add server:** pick one or more cards: over the internet, through Cloudflare, ArvanCloud or a
+   proxy, over a GRE or VXLAN link (one of the two). The number on a card is its place in the
+   order; ↑ ↓ change it. The new server's agent gets those ways and no others.
+3. **Servers, Edit and connection:** each server's list: the order (↑ ↓), which ways are on, its
    proxy, and **Check now**. The list is sent to the agent while it is connected and kept there,
-   so it has it when it is needed: set it up before a network gets worse.
+   so it has it when it is needed: set it up before a network gets worse. The agent follows a new
+   list within seconds (since 2.9.3; an older one after it restarts). The address, port and
+   protocol of the direct way are under it: changing those needs a new code, the list does not.
 
 The agent tries the ways in order. A way it has kept a link up on gets a second try before the
-next one; any other is passed after one failure. On a fallback, every 5 minutes it tries the ways
+next one; any other is passed after one failure. A way whose links get through but do not last
+(three in a row under three minutes, as when a filter stalls them) is left too, and rests for 15
+minutes, longer each time up to two hours, unless the list is changed. On a fallback, every 5 minutes it tries the ways
 before it again and moves back when one works. Every hour it checks every way (a link that only
 proves it got through: the panel lets it go and the working link stays), and the panel shows the
 result in the list and which way the link came by on the server's card.

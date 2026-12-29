@@ -4,6 +4,7 @@ import type { GreJoin, LinkKind, LinkTransport, PanelAddresses, ServerInfo } fro
 import { NewGreLinkFields, greJoinError, linkIpOk, networkOfKind, panelEnd } from "./GreLink";
 import { AgentPortField, agentPortError, agentPortOf, agentPortOk } from "./AgentPort";
 import { useNetworks } from "./Networks";
+import { RoutesField, viaLabel } from "./Routes";
 import { useApp } from "./store";
 import { linkPorts, reverseOk } from "./transport";
 import { CodeBlock, Dialog, Icon, Seg, useAgo } from "./ui";
@@ -17,7 +18,8 @@ const TRANSPORTS: LinkTransport[] = ["auto", "tcpmux", "kcp", "wss", "quic"];
  * A server whose agent is not connected, or one that is to change how its agent reaches the
  * panel: what the panel knows, what to look at on that server, and a join code that makes the
  * new agent that same server again (same name, same tunnels, same private network links).
- * Also its name.
+ * Also its name, and its ways to the panel (direct, through a CDN, through a proxy): the address
+ * picked here is the direct way's, and is the only one of them that needs a new code.
  */
 export function ServerFixDialog({ server, servers, agentsOn, onChanged, onClose }: { server: ServerInfo; servers: ServerInfo[]; agentsOn: boolean; onChanged: () => void; onClose: () => void }) {
   const { t, toast, digitsOf } = useApp();
@@ -48,6 +50,8 @@ export function ServerFixDialog({ server, servers, agentsOn, onChanged, onClose 
   const [left, setLeft] = useState(0);
   const [error, setError] = useState("");
   const [nameError, setNameError] = useState("");
+  // The direct way's settings are open from the start when a new code is what a server that is away needs.
+  const [directOpen, setDirectOpen] = useState(!server.online || !!server.reverse);
   const back = !!code && wasOffline.current && live.online;
 
   useEffect(() => {
@@ -131,6 +135,66 @@ export function ServerFixDialog({ server, servers, agentsOn, onChanged, onClose 
   const panelPublic = panelEnd(own, ip);
   const ready = way === "reverse" ? (newLink ? linkIpOk(ip) && panelPublic !== null && portOk : viaLink ? portOk : reverseOk(rhost, rport)) : !!host.trim() && agentPortOk(ownPort);
 
+  // The ways across a private link (the one its agent joined over is the direct way already).
+  const links = mine.filter((g) => g.link !== live.gre?.link).map((g) => ({ name: t("fix.addr.gre", { kind: kindLabel(g.kind), network: g.network }), addr: g.addr }));
+  const makeButton = (
+    <button className={`btn btn-sm ${way === "reverse" || !live.online ? "btn-primary" : "btn-ghost"}`} type="button" disabled={!ready || blocked} onClick={() => void make()}>
+      {t("fix.make")}
+    </button>
+  );
+  // Where the direct way dials: the address, port and protocol, which the agent gets with a new code.
+  const direct = (
+    <>
+      <button className="linklike small route-open" type="button" aria-expanded={directOpen} onClick={() => setDirectOpen(!directOpen)}>
+        <Icon name="edit" size={14} />
+        {t("fix.direct")}
+      </button>
+      {directOpen && (
+        <div className="route-direct">
+          <div className="field">
+            <label htmlFor="fix-host">{t("fix.host")}</label>
+            {choices.length > 1 && (
+              <div className="addr-picks" role="group" aria-label={t("fix.host")}>
+                {choices.map(([label, value]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    className="addr-pick"
+                    aria-pressed={host === value}
+                    onClick={() => {
+                      picked.current = true;
+                      setHost(value);
+                    }}
+                  >
+                    <span>{label}</span>
+                    <code dir="ltr">{value}</code>
+                  </button>
+                ))}
+              </div>
+            )}
+            <input className="text mono" id="fix-host" dir="ltr" value={host} onChange={(e) => setHost(e.target.value)} />
+            <span className="help">{t("add.addrHelp")}</span>
+            {greNow && <span className="help">{t("fix.greHelp", { network: greNow.network })}</span>}
+            {!greNow && (own?.gre ?? []).some((g) => g.server === server.id) && <span className="help">{t("fix.greAvailable")}</span>}
+            <span className="err">{error}</span>
+          </div>
+          <AgentPortField id="fix-port" value={ownPort} onChange={setOwnPort} main={port} />
+          <div className="field">
+            <span className="label">{t("fix.protocol")}</span>
+            <Seg<LinkTransport> value={transport} options={TRANSPORTS.map((x) => [x, t(`add.x.${x}`)] as [LinkTransport, string])} onChange={setTransport} />
+            <span className="help">{t(`add.x.${transport}.d`, { p: portText(transport) })}</span>
+            <span className="help">{t("fix.protocolWhy")}</span>
+            {transport !== "auto" && <span className="help">{t("add.newAgent")}</span>}
+          </div>
+          <div className="field">
+            <span className="help">{t("fix.codeHelp")}</span>
+            <div className="route-acts">{makeButton}</div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+
   return (
     <Dialog
       title={title}
@@ -151,13 +215,9 @@ export function ServerFixDialog({ server, servers, agentsOn, onChanged, onClose 
         ) : (
           <>
             <button className="btn btn-ghost btn-sm" type="button" onClick={onClose}>
-              {code ? t("close") : t("cancel")}
+              {code || way === "dial" ? t("close") : t("cancel")}
             </button>
-            {!code && (
-              <button className="btn btn-primary btn-sm" type="button" disabled={!ready || blocked} onClick={() => void make()}>
-                {t("fix.make")}
-              </button>
-            )}
+            {!code && way === "reverse" && makeButton}
           </>
         )
       }
@@ -167,7 +227,7 @@ export function ServerFixDialog({ server, servers, agentsOn, onChanged, onClose 
       <div className="fix-state">
         {live.online ? (
           <p>
-            <Icon name="check" size={16} /> {t("fix.onlineNow")}
+            <Icon name="check" size={16} /> {t("fix.onlineNow")} {live.health?.via && t("route.via", { via: viaLabel(t, live.health.via) })}
           </p>
         ) : (
           <>
@@ -318,48 +378,7 @@ export function ServerFixDialog({ server, servers, agentsOn, onChanged, onClose 
         </>
       )}
 
-      {!code && way === "dial" && (
-        <>
-          <div className="field">
-            <label htmlFor="fix-host">{t("add.host")}</label>
-            {choices.length > 1 && (
-              <div className="addr-picks" role="group" aria-label={t("add.host")}>
-                {choices.map(([label, value]) => (
-                  <button
-                    key={value}
-                    type="button"
-                    className="addr-pick"
-                    aria-pressed={host === value}
-                    onClick={() => {
-                      picked.current = true;
-                      setHost(value);
-                    }}
-                  >
-                    <span>{label}</span>
-                    <code dir="ltr">{value}</code>
-                  </button>
-                ))}
-              </div>
-            )}
-            <input className="text mono" id="fix-host" dir="ltr" value={host} onChange={(e) => setHost(e.target.value)} />
-            <span className="help">{t("add.addrHelp")}</span>
-            {greNow && <span className="help">{t("fix.greHelp", { network: greNow.network })}</span>}
-            {!greNow && (own?.gre ?? []).some((g) => g.server === server.id) && <span className="help">{t("fix.greAvailable")}</span>}
-            <span className="err">{error}</span>
-          </div>
-          <AgentPortField id="fix-port" value={ownPort} onChange={setOwnPort} main={port} />
-          <div className="field">
-            <span className="label">{t("fix.protocol")}</span>
-            <Seg<LinkTransport> value={transport} options={TRANSPORTS.map((x) => [x, t(`add.x.${x}`)] as [LinkTransport, string])} onChange={setTransport} />
-            <span className="help">{t(`add.x.${transport}.d`, { p: portText(transport) })}</span>
-            <span className="help">{t("fix.protocolWhy")}</span>
-            {transport !== "auto" && <span className="help">{t("add.newAgent")}</span>}
-          </div>
-          <div className="field">
-            <span className="help">{t("fix.codeHelp")}</span>
-          </div>
-        </>
-      )}
+      {!code && way === "dial" && <RoutesField server={live} directAt={t("route.directAt", { port: live.agent_port ?? port ?? "?" })} direct={direct} links={links} />}
 
       {code && (
         <>

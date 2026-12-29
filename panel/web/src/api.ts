@@ -90,6 +90,15 @@ export interface RouteSpec {
   domain?: string;
   /** A proxy way: socks5://[user:password@]host:port */
   proxy?: string;
+  /** A direct way to another address of the panel than the one the agent joined with (its end of a private link). */
+  host?: string;
+}
+
+/** One way asked for in *Add server*: `link` is the private link the panel makes for the new server. */
+export interface JoinWayAsk {
+  way: "direct" | "link" | "cloudflare" | "arvan" | "proxy";
+  domain?: string;
+  proxy?: string;
 }
 
 /** Whether one way to the panel got through when the agent last tried it. */
@@ -769,8 +778,9 @@ export const api = {
   /** `tunnel_meta`: the names tunnels are shown by and their places, by tunnel name (missing from an older panel). */
   servers: () => call<{ servers: ServerInfo[]; agents: boolean; tunnel_meta?: Record<string, TunnelMeta> }>("GET", "servers"),
   /** With `port`, the server gets an agents port of its own (and is listed now, waiting for its agent). */
-  joinCode: (name: string | undefined, host: string, transport: LinkTransport, port?: number, route?: { route: RouteKind; domain?: string; proxy?: string }) =>
-    call<{ code: string; valid_for: number; id?: string; name?: string; port?: number }>("POST", "servers/join-code", { name, host, transport, port, ...route }),
+  /** `ways`: how the new server reaches the panel, in the order its agent tries them; with `gre`, a private link is made for the `link` one (the answer then says what was made). */
+  joinCode: (name: string | undefined, host: string, transport: LinkTransport, port: number | undefined, ways: JoinWayAsk[], gre?: NewGreLink) =>
+    call<{ code: string; valid_for: number; port?: number } & Partial<GreJoin>>("POST", "servers/join-code", { name, host, transport, port, ways, gre }),
   domains: () => call<{ domains: Domain[]; cdn_port: number; cloudflare_ports: number[]; agents_on: boolean }>("GET", "domains"),
   addDomain: (name: string, kind: string, clean_ip: string, port: number) => call<Domain>("POST", "domains", { name, kind, clean_ip, port }),
   deleteDomain: (id: string) => call<object>("POST", "domains/delete", { id }),
@@ -779,9 +789,6 @@ export const api = {
   setRoutes: (server: string, list: RouteSpec[]) => call<{ sent: boolean; error?: string }>("POST", "servers/routes", { server, list }),
   checkRoutes: (server: string) => call<{ checks: RouteCheck[] }>("POST", "servers/routes/check", { server }),
   panelAddresses: () => call<PanelAddresses>("GET", "servers/panel-addresses"),
-  /** With `port`, the server's agent dials an agents port of its own across the link. */
-  joinGre: (name: string | undefined, ip: string, network: string | undefined, transport: LinkTransport, kind: LinkKind = "gre", port?: number) =>
-    call<GreJoin>("POST", "servers/join-gre", { name, ip, network, transport, kind, port }),
   /** `net_left`: the server was offline, so the private network interfaces the panel made there stay on it. */
   removeServer: (id: string) => call<{ net_left?: boolean }>("POST", "servers/remove", { id }),
   /** With `gre`, a GRE link to the server is made first and the link to the panel goes across it (the answer then says what was made). */
@@ -840,8 +847,8 @@ export const api = {
   deleteNetwork: (id: string, links = false, force = false) => call<NetDeleted>("POST", "networks/delete", { id, links, force }),
   /** `ipv6`: between the servers' IPv6 addresses (left out: as the network's links are). */
   createLinks: (network: string, servers: string[], hub?: string, ipv6?: boolean) => call<{ op: string }>("POST", "networks/links", { network, servers, hub, ipv6 }),
-  /** A GRE link between two servers, in the first GRE network (made if there is none). */
-  linkPairGre: (a: string, b: string) => call<{ op: string }>("POST", "networks/links", { network: "", kind: "gre", servers: [a, b] }),
+  /** A link of `kind` between two servers, in the first network of that kind (made if there is none). */
+  linkPair: (a: string, b: string, kind: string) => call<{ op: string }>("POST", "networks/links", { network: "", kind, servers: [a, b] }),
   /** Moves a link between its servers' IPv4 and IPv6 addresses (an operation to follow). */
   setLinkFamily: (id: string, ipv6: boolean) => call<{ op: string }>("POST", "networks/links/family", { id, ipv6 }),
   /** `force`: delete a link that an offline server's agent reaches the panel through. */
