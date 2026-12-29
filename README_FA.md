@@ -91,9 +91,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/lalash/kariz-lalash/main/scr
 </div>
 
 ```
-kariz-v2.9.0-x86_64-linux.tar.gz
-kariz-v2.9.0-x86_64-linux.tar.gz.sha256
-kariz-v2.9.0-x86_64-linux.tar.gz.sig
+kariz-v2.9.3-x86_64-linux.tar.gz
+kariz-v2.9.3-x86_64-linux.tar.gz.sha256
+kariz-v2.9.3-x86_64-linux.tar.gz.sig
 ```
 
 <div dir="rtl">
@@ -103,9 +103,9 @@ kariz-v2.9.0-x86_64-linux.tar.gz.sig
 </div>
 
 ```bash
-cd /root && tar -xzf kariz-v2.9.0-x86_64-linux.tar.gz
-bash kariz-v2.9.0-x86_64-linux/scripts/kariz.sh panel install       # پنل
-bash kariz-v2.9.0-x86_64-linux/scripts/kariz.sh --agent kz1_...     # یا agent (کد از «افزودن سرور»)
+cd /root && tar -xzf kariz-v2.9.3-x86_64-linux.tar.gz
+bash kariz-v2.9.3-x86_64-linux/scripts/kariz.sh panel install       # پنل
+bash kariz-v2.9.3-x86_64-linux/scripts/kariz.sh --agent kz1_...     # یا agent (کد از «افزودن سرور»)
 ```
 
 <div dir="rtl">

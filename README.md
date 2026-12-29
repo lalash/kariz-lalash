@@ -82,17 +82,17 @@ Where the server cannot reach GitHub, download the release on your own computer 
 [Releases](https://github.com/lalash/kariz-lalash/releases/latest): the three files for the server's CPU (`uname -m` on it), for example
 
 ```
-kariz-v2.9.0-x86_64-linux.tar.gz
-kariz-v2.9.0-x86_64-linux.tar.gz.sha256
-kariz-v2.9.0-x86_64-linux.tar.gz.sig
+kariz-v2.9.3-x86_64-linux.tar.gz
+kariz-v2.9.3-x86_64-linux.tar.gz.sha256
+kariz-v2.9.3-x86_64-linux.tar.gz.sig
 ```
 
 copy them to `/root` on the server, then:
 
 ```bash
-cd /root && tar -xzf kariz-v2.9.0-x86_64-linux.tar.gz
-bash kariz-v2.9.0-x86_64-linux/scripts/kariz.sh panel install       # the panel
-bash kariz-v2.9.0-x86_64-linux/scripts/kariz.sh --agent kz1_...     # or an agent (the code from Add server)
+cd /root && tar -xzf kariz-v2.9.3-x86_64-linux.tar.gz
+bash kariz-v2.9.3-x86_64-linux/scripts/kariz.sh panel install       # the panel
+bash kariz-v2.9.3-x86_64-linux/scripts/kariz.sh --agent kz1_...     # or an agent (the code from Add server)
 ```
 
 Nothing is downloaded: the script installs from the archive next to it, after checking its signature.
