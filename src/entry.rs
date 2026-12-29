@@ -40,10 +40,10 @@ const POOL_CAPACITY: usize = 1024;
 const PROBE_EVERY: Duration = Duration::from_secs(10);
 /// How often the health probe goes through the tunnel to a target, the way a user's
 /// connection does; the first one waits a little for the sessions to come up.
-const HEALTH_EVERY: Duration = Duration::from_secs(15);
-const HEALTH_FIRST: Duration = Duration::from_secs(5);
+pub(crate) const HEALTH_EVERY: Duration = Duration::from_secs(15);
+pub(crate) const HEALTH_FIRST: Duration = Duration::from_secs(5);
 /// A probe without an answer by then failed.
-const HEALTH_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const HEALTH_WAIT: Duration = Duration::from_secs(10);
 /// An exit side too old to answer probes is asked again this rarely (it may be updated).
 const HEALTH_UNSUPPORTED_EVERY: Duration = Duration::from_secs(600);
 /// At most one warning about a full tunnel this often.

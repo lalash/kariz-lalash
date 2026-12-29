@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.9.4 - 2026-12-30
+
+A kernel tunnel (`gre`) shows live numbers like every other tunnel. Update the servers: the numbers
+come from the entry side.
+
+- **Fixed: the throughput of a kernel tunnel jumped between 0 and too much.** Its traffic counters
+  were read about every 12 seconds while the panel works out a rate every 2, so most readings showed
+  0 and one showed 12 seconds' worth at once. The counters are now read at the moment they are asked
+  for. They also go on from where they were when a firewall reload removes the rules.
+- **Latency, open connections and time connected of a kernel tunnel.** The round trip is the ping
+  across the link, connections (TCP, and UDP flows) are counted from the kernel's connection
+  tracking, and *connected for* no longer starts again at every ping. The sessions card is gone from
+  its page: a kernel tunnel has none.
+- **The health check covers kernel tunnels.** Every 15 seconds the entry side connects to the
+  service on the exit server across the link, so a service that is down, or that listens on
+  127.0.0.1 only, is said so on the tunnel's page, in *Needs attention* and by the Telegram bot.
+
 ## 2.9.3 - 2026-12-29
 
 A server can be added with several ways to the panel, in an order; the ways are part of its Edit

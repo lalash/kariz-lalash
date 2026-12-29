@@ -23,8 +23,9 @@
 //! on the link: the packets reach it at that address, not at 127.0.0.1.
 //!
 //! The process stays running to keep the rules, to say whether the other side answers
-//! (pings across the link, like every other tunnel's "connected"), and to count the traffic
-//! of each port from the rules' counters.
+//! (pings across the link, like every other tunnel's "connected"), to count the traffic
+//! and the connections of each port from the rules' counters and the kernel's connection
+//! tracking, and to check now and then that the service on the exit server takes connections.
 //!
 //! The tunnel's speed test (`kariz speedtest`, the panel's) has no Kariz connection to run
 //! over, so it gets one of its own across the link: the exit side listens on its address on
@@ -44,8 +45,10 @@ use tracing::{info, warn};
 
 use crate::channel::{self, Channel};
 use crate::config::{Config, ForwardProtocol, Role, TransportKind};
+use crate::conntrack::{self, Flow};
 use crate::crypto::Crypto;
-use crate::stats::Stats;
+use crate::entry::{HEALTH_EVERY, HEALTH_FIRST, HEALTH_WAIT};
+use crate::stats::{ProbeOutcome, Stats};
 use crate::transport::{Dialer, Settings};
 
 /// How often the other side is pinged across the link.
@@ -102,9 +105,14 @@ impl Answers {
     }
 }
 
-/// How often the rules' counters are read, and checked to still be there (a firewall
-/// reload, `ufw reload` or Docker, can take them away).
+/// How often the rules are checked to still be there (a firewall reload, `ufw reload` or
+/// Docker, can take them away).
 const CHECK_EVERY: Duration = Duration::from_secs(10);
+
+/// How often the open connections are counted, at most: the kernel's whole table is read
+/// for it. On a server with so many that it takes long, it is done less often, so it never
+/// takes more than about a twentieth of one CPU.
+const CONNECTIONS_EVERY: Duration = Duration::from_secs(4);
 
 /// The tables the rules go in, and are looked for in.
 const TABLES: [&str; 3] = ["filter", "nat", "mangle"];
@@ -160,6 +168,12 @@ fn count_tag(tag: &str, i: usize, up: bool) -> String {
     format!("{tag}:f{i}:{}", if up { "up" } else { "down" })
 }
 
+/// The comment of the rule that sends forward `i`'s users to the exit side. The `nat` table
+/// sees the first packet of a connection only, so its counter is the number of connections.
+fn new_tag(tag: &str, i: usize) -> String {
+    format!("{tag}:f{i}:new")
+}
+
 fn protocols(p: ForwardProtocol) -> &'static [&'static str] {
     match p {
         ForwardProtocol::Tcp => &["tcp"],
@@ -203,6 +217,7 @@ pub fn rules(role: Role, name: &str, link: &Link, ports: &[Port]) -> Vec<Rule> {
         let (port, target) = (p.port.to_string(), p.target_port.to_string());
         let to = format!("{peer}:{target}");
         let (up, down) = (count_tag(&tag, i, true), count_tag(&tag, i, false));
+        let new = new_tag(&tag, i);
         for proto in protocols(p.protocol) {
             out.push(rule(
                 "filter",
@@ -258,7 +273,7 @@ pub fn rules(role: Role, name: &str, link: &Link, ports: &[Port]) -> Vec<Rule> {
                 "-m",
                 "comment",
                 "--comment",
-                &tag,
+                &new,
                 "-j",
                 "DNAT",
                 "--to-destination",
@@ -443,8 +458,17 @@ pub fn removals(text: &str, tag: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Bytes counted by each counting rule of `iptables -S FORWARD -v`, by its comment.
-pub fn counters(text: &str) -> Vec<(String, u64)> {
+/// What a rule counted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Counted {
+    pub comment: String,
+    pub udp: bool,
+    pub packets: u64,
+    pub bytes: u64,
+}
+
+/// What each counting rule of `iptables -S CHAIN -v` counted.
+pub fn counters(text: &str) -> Vec<Counted> {
     text.lines()
         .filter_map(|l| {
             let words: Vec<&str> = l.split_whitespace().collect();
@@ -452,27 +476,61 @@ pub fn counters(text: &str) -> Vec<(String, u64)> {
                 .windows(2)
                 .find(|w| w[0] == "--comment")
                 .map(|w| w[1].trim_matches('"').to_owned())?;
-            let bytes = words
+            let (packets, bytes) = words
                 .windows(3)
                 .find(|w| w[0] == "-c")
-                .and_then(|w| w[2].parse().ok())?;
-            Some((comment, bytes))
+                .and_then(|w| Some((w[1].parse().ok()?, w[2].parse().ok()?)))?;
+            Some(Counted {
+                comment,
+                udp: words.windows(2).any(|w| w == ["-p", "udp"]),
+                packets,
+                bytes,
+            })
         })
         .collect()
 }
 
 /// Up and down bytes of forward `i` from the counters (both protocols of a `tcp+udp` rule).
-fn forward_bytes(counts: &[(String, u64)], tag: &str, i: usize) -> (u64, u64) {
-    let (up, down) = (count_tag(tag, i, true), count_tag(tag, i, false));
-    counts.iter().fold((0, 0), |(u, d), (c, b)| {
-        if *c == up {
-            (u + b, d)
-        } else if *c == down {
-            (u, d + b)
-        } else {
-            (u, d)
+fn forward_bytes(counts: &[Counted], tag: &str, i: usize) -> (u64, u64) {
+    let of = |comment: String| {
+        counts
+            .iter()
+            .filter(|c| c.comment == comment)
+            .map(|c| c.bytes)
+            .sum()
+    };
+    (of(count_tag(tag, i, true)), of(count_tag(tag, i, false)))
+}
+
+/// TCP connections and UDP flows of forward `i` since its rules were put in.
+fn forward_new(counts: &[Counted], tag: &str, i: usize) -> (u64, u64) {
+    let new = new_tag(tag, i);
+    let of = |udp: bool| {
+        counts
+            .iter()
+            .filter(|c| c.comment == new && c.udp == udp)
+            .map(|c| c.packets)
+            .sum()
+    };
+    (of(false), of(true))
+}
+
+/// A counter that starts again at 0 when its rule is put back (after a firewall reload),
+/// kept growing.
+#[derive(Debug, Default, Clone, Copy)]
+struct Grown {
+    before: u64,
+    last: u64,
+}
+
+impl Grown {
+    fn note(&mut self, now: u64) -> u64 {
+        if now < self.last {
+            self.before += self.last;
         }
-    })
+        self.last = now;
+        self.before + now
+    }
 }
 
 async fn run_out(program: &str, args: &[String]) -> Result<String> {
@@ -573,8 +631,19 @@ async fn discover(config: &Config) -> Result<Link> {
     }
 }
 
-/// Whether the other side answers a ping across the link.
-async fn ping(link: &Link) -> bool {
+/// The round trip `ping -q` measured, from its last line: `rtt min/avg/max/mdev =
+/// 71.3/71.3/71.3/0.0 ms` (BusyBox: `round-trip min/avg/max = ...`).
+fn round_trip(text: &str) -> Option<Duration> {
+    let (_, numbers) = text
+        .lines()
+        .find(|l| l.contains("min/avg"))?
+        .split_once('=')?;
+    let ms: f64 = numbers.trim().split('/').nth(1)?.trim().parse().ok()?;
+    (ms.is_finite() && ms >= 0.0).then(|| Duration::from_secs_f64(ms / 1000.0))
+}
+
+/// Pings the other side across the link: whether it answers, and how long it took.
+async fn ping(link: &Link) -> Option<Option<Duration>> {
     let args = strings(&[
         "-n",
         "-q",
@@ -586,7 +655,8 @@ async fn ping(link: &Link) -> bool {
         &link.dev,
         &link.peer.to_string(),
     ]);
-    run_out("ping", &args).await.is_ok()
+    let text = run_out("ping", &args).await.ok()?;
+    Some(round_trip(&text))
 }
 
 /// Turns on IPv4 forwarding: the entry side's kernel forwards the users' packets to the
@@ -740,15 +810,25 @@ pub async fn run(config: Config) -> Result<()> {
         }
     }
 
+    if config.role == Role::Entry {
+        let meter = Arc::new(Meter::new(&tag, &link, &ports, &stats));
+        tasks.spawn(count_connections(meter.clone()));
+        stats.refresh_with(move || {
+            let meter = meter.clone();
+            async move { meter.read_traffic().await }
+        });
+        tasks.spawn(health(stats.clone(), link.peer, tcp_targets(&ports)));
+    }
+
     let mut answers = Answers::default();
     let mut checked = Instant::now();
     loop {
         let answered = ping(&link).await;
-        let change = answers.note(answered);
-        if answered {
-            stats.peer.link_up();
+        let change = answers.note(answered.is_some());
+        if let Some(rtt) = answered {
+            stats.peer.answered(rtt);
         } else if answers.gone() {
-            stats.peer.failed(&format_args!(
+            stats.peer.silent(&format_args!(
                 "no answer from {} across {}: check the other side's tunnel and that nothing \
                  between the two servers drops GRE (IP protocol 47)",
                 link.peer, link.dev
@@ -775,9 +855,6 @@ pub async fn run(config: Config) -> Result<()> {
                     warn!(error = %format!("{e:#}"), "gre: could not put the rules back");
                 }
             }
-            if config.role == Role::Entry {
-                count_traffic(&tag, &stats).await;
-            }
         }
         if let Some(Ok(Err(e))) = tasks.try_join_next() {
             warn!(error = %format!("{e:#}"), "gre: the control socket or the speed test listener stopped");
@@ -786,21 +863,171 @@ pub async fn run(config: Config) -> Result<()> {
     }
 }
 
-/// The bytes of each forward, from its counting rules.
-async fn count_traffic(tag: &str, stats: &Arc<Stats>) {
-    let Ok(text) = run_out(
-        "iptables",
-        &strings(&["-w", "10", "-t", "filter", "-S", "FORWARD", "-v"]),
-    )
-    .await
-    else {
+/// Reads what the kernel counted for the tunnel's ports.
+struct Meter {
+    tag: String,
+    link: Link,
+    ports: Vec<Port>,
+    stats: Arc<Stats>,
+    /// Per forward: bytes up and down, TCP connections and UDP flows.
+    grown: tokio::sync::Mutex<Vec<[Grown; 4]>>,
+}
+
+/// Open TCP connections and UDP flows of each port, from the kernel's table: the ones asked
+/// for at the port and answered across the link. The health check's own (made here, to the
+/// link's address itself) are not users.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Open {
+    tcp: u64,
+    udp: u64,
+}
+
+fn note_open(open: &mut [Open], ports: &[Port], peer: Ipv4Addr, kept: u32, f: &Flow) {
+    if f.reply_src != peer || f.orig_dst == peer || !f.is_open(kept) {
         return;
-    };
-    let counts = counters(&text);
-    for (i, f) in stats.forwards.iter().enumerate() {
-        let (up, down) = forward_bytes(&counts, tag, i);
-        f.traffic.up.store(up, Relaxed);
-        f.traffic.down.store(down, Relaxed);
+    }
+    let udp = f.proto == conntrack::UDP;
+    let place = ports.iter().position(|p| {
+        p.port == f.orig_port
+            && p.target_port == f.reply_port
+            && p.address.map_or(true, |a| a == f.orig_dst)
+            && if udp {
+                p.protocol.has_udp()
+            } else {
+                p.protocol.has_tcp()
+            }
+    });
+    if let Some(o) = place.and_then(|i| open.get_mut(i)) {
+        *if udp { &mut o.udp } else { &mut o.tcp } += 1;
+    }
+}
+
+impl Meter {
+    fn new(tag: &str, link: &Link, ports: &[Port], stats: &Arc<Stats>) -> Self {
+        Self {
+            tag: tag.to_owned(),
+            link: link.clone(),
+            ports: ports.to_vec(),
+            stats: stats.clone(),
+            grown: tokio::sync::Mutex::new(vec![Default::default(); ports.len()]),
+        }
+    }
+
+    /// The bytes of each forward and its connections so far, from the rules' counters.
+    async fn read_traffic(&self) {
+        // Held while they are read, so an older reading never comes after a newer one.
+        let mut grown = self.grown.lock().await;
+        let list = |table: &'static str, chain: &'static str| async move {
+            let args = strings(&["-w", "1", "-t", table, "-S", chain, "-v"]);
+            run_out("iptables", &args).await.map(|t| counters(&t))
+        };
+        let (moved, new) = tokio::join!(list("filter", "FORWARD"), list("nat", "PREROUTING"));
+        for (i, (f, g)) in self.stats.forwards.iter().zip(grown.iter_mut()).enumerate() {
+            if let Ok(counts) = &moved {
+                let (up, down) = forward_bytes(counts, &self.tag, i);
+                f.traffic.up.store(g[0].note(up), Relaxed);
+                f.traffic.down.store(g[1].note(down), Relaxed);
+            }
+            if let Ok(counts) = &new {
+                let (tcp, udp) = forward_new(counts, &self.tag, i);
+                f.kernel_totals(g[2].note(tcp), g[3].note(udp));
+            }
+        }
+    }
+
+    /// Counts the open connections of each forward. Blocking.
+    fn read_connections(&self) -> std::io::Result<()> {
+        let mut open = vec![Open::default(); self.ports.len()];
+        let kept = conntrack::established_timeout();
+        conntrack::each_flow(|f| note_open(&mut open, &self.ports, self.link.peer, kept, &f))?;
+        for (f, o) in self.stats.forwards.iter().zip(open) {
+            f.kernel_open(o.tcp, o.udp);
+        }
+        Ok(())
+    }
+}
+
+/// Keeps the number of open connections, for the tunnel's whole life.
+async fn count_connections(meter: Arc<Meter>) -> Result<()> {
+    let mut told = false;
+    loop {
+        let started = Instant::now();
+        let m = meter.clone();
+        let read = tokio::task::spawn_blocking(move || m.read_connections()).await?;
+        if let Err(e) = read {
+            if !std::mem::replace(&mut told, true) {
+                warn!(error = %e, "gre: the kernel's connection table could not be read; open connections are not counted");
+            }
+        }
+        tokio::time::sleep(CONNECTIONS_EVERY.max(started.elapsed() * 20)).await;
+    }
+}
+
+/// The exit side's TCP ports, once each.
+fn tcp_targets(ports: &[Port]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::new();
+    for p in ports.iter().filter(|p| p.protocol.has_tcp()) {
+        if !out.contains(&p.target_port) {
+            out.push(p.target_port);
+        }
+    }
+    out
+}
+
+const SILENT: &str = "the other side does not answer across the link";
+
+/// What connecting across the link to `to`, a port of the exit server, says.
+fn reached(
+    tried: std::io::Result<()>,
+    link_answers: bool,
+    to: SocketAddr,
+) -> (ProbeOutcome, Option<String>) {
+    match tried {
+        Ok(()) => (ProbeOutcome::Ok, None),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => (
+            ProbeOutcome::TargetFailed,
+            Some(format!(
+                "{to} refused the connection: is the service on the exit server running, and \
+                 does it listen on 0.0.0.0 or {}, not only on 127.0.0.1?",
+                to.ip()
+            )),
+        ),
+        Err(e) if link_answers => (
+            ProbeOutcome::TargetFailed,
+            Some(format!(
+                "the exit server answers, but not on {to} ({e}): does a firewall there drop it?"
+            )),
+        ),
+        Err(_) => (ProbeOutcome::Failed, Some(SILENT.to_owned())),
+    }
+}
+
+/// Checks every [`HEALTH_EVERY`] that a user gets through, like every other tunnel's health
+/// probe: connects across the link to each of the exit side's ports in turn. With only UDP
+/// ports, whether the link answers is what can be said.
+async fn health(stats: Arc<Stats>, peer: Ipv4Addr, targets: Vec<u16>) -> Result<()> {
+    tokio::time::sleep(HEALTH_FIRST).await;
+    let mut turn = 0;
+    loop {
+        if targets.is_empty() {
+            let rtt = stats.peer.answers();
+            let (outcome, error) = match rtt {
+                Some(_) => (ProbeOutcome::Ok, None),
+                None => (ProbeOutcome::Failed, Some(SILENT.to_owned())),
+            };
+            stats.probe.record("", outcome, rtt.flatten(), error);
+        } else {
+            let to = SocketAddr::from((peer, targets[turn % targets.len()]));
+            turn = turn.wrapping_add(1);
+            let started = Instant::now();
+            let tried = tokio::time::timeout(HEALTH_WAIT, tokio::net::TcpStream::connect(to)).await;
+            let took = started.elapsed();
+            let tried = tried.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
+            let (outcome, error) = reached(tried.map(drop), stats.peer.answers().is_some(), to);
+            let took = (outcome == ProbeOutcome::Ok).then_some(took);
+            stats.probe.record(&to.to_string(), outcome, took, error);
+        }
+        tokio::time::sleep(HEALTH_EVERY).await;
     }
 }
 
@@ -846,10 +1073,10 @@ mod tests {
                 "-t filter -I INPUT -i kz-3c809 -m comment --comment kariz-gre:web -j ACCEPT",
                 "-t filter -I FORWARD -o kz-3c809 -d 10.77.0.2/32 -p tcp --dport 8443 -m comment --comment kariz-gre:web:f0:up -j ACCEPT",
                 "-t filter -I FORWARD -i kz-3c809 -s 10.77.0.2/32 -p tcp --sport 8443 -m comment --comment kariz-gre:web:f0:down -j ACCEPT",
-                "-t nat -A PREROUTING -p tcp -m addrtype --dst-type LOCAL --dport 443 -m comment --comment kariz-gre:web -j DNAT --to-destination 10.77.0.2:8443",
+                "-t nat -A PREROUTING -p tcp -m addrtype --dst-type LOCAL --dport 443 -m comment --comment kariz-gre:web:f0:new -j DNAT --to-destination 10.77.0.2:8443",
                 "-t filter -I FORWARD -o kz-3c809 -d 10.77.0.2/32 -p udp --dport 53 -m comment --comment kariz-gre:web:f1:up -j ACCEPT",
                 "-t filter -I FORWARD -i kz-3c809 -s 10.77.0.2/32 -p udp --sport 53 -m comment --comment kariz-gre:web:f1:down -j ACCEPT",
-                "-t nat -A PREROUTING -p udp -d 203.0.113.5 --dport 53 -m comment --comment kariz-gre:web -j DNAT --to-destination 10.77.0.2:53",
+                "-t nat -A PREROUTING -p udp -d 203.0.113.5 --dport 53 -m comment --comment kariz-gre:web:f1:new -j DNAT --to-destination 10.77.0.2:53",
                 "-t nat -A POSTROUTING -o kz-3c809 -d 10.77.0.2/32 -m comment --comment kariz-gre:web -j SNAT --to-source 10.77.0.1",
                 "-t mangle -A FORWARD -o kz-3c809 -p tcp --tcp-flags SYN,RST SYN -m comment --comment kariz-gre:web -j TCPMSS --clamp-mss-to-pmtu",
                 "-t mangle -A FORWARD -i kz-3c809 -p tcp --tcp-flags SYN,RST SYN -m comment --comment kariz-gre:web -j TCPMSS --clamp-mss-to-pmtu",
@@ -907,6 +1134,124 @@ mod tests {
         assert_eq!(forward_bytes(&counts, &tag("web"), 0), (4300, 90000));
         assert_eq!(forward_bytes(&counts, &tag("web"), 1), (60, 0));
         assert_eq!(forward_bytes(&counts, &tag("web"), 2), (0, 0));
+        let text =
+            "-A PREROUTING -p tcp -m addrtype --dst-type LOCAL -m tcp --dport 443 -m comment --comment \"kariz-gre:web:f0:new\" -c 646 39908 -j DNAT --to-destination 10.77.0.2:443\n\
+            -A PREROUTING -p udp -m addrtype --dst-type LOCAL -m udp --dport 443 -m comment --comment \"kariz-gre:web:f0:new\" -c 215 142882 -j DNAT --to-destination 10.77.0.2:443\n";
+        let counts = counters(text);
+        assert_eq!(forward_new(&counts, &tag("web"), 0), (646, 215));
+        assert_eq!(forward_new(&counts, &tag("web"), 1), (0, 0));
+    }
+
+    #[test]
+    fn a_counter_keeps_growing_when_its_rule_is_put_back() {
+        let mut g = Grown::default();
+        assert_eq!(g.note(100), 100);
+        assert_eq!(g.note(150), 150);
+        assert_eq!(g.note(0), 150);
+        assert_eq!(g.note(30), 180);
+    }
+
+    #[test]
+    fn open_connections_are_counted_for_the_port_users_came_in_by() {
+        let port = |address: Option<&str>, port, target_port, protocol| Port {
+            address: address.map(|a| a.parse().unwrap()),
+            port,
+            target_port,
+            protocol,
+        };
+        let ports = [
+            port(None, 443, 8443, ForwardProtocol::TcpUdp),
+            port(Some("203.0.113.5"), 80, 8080, ForwardProtocol::Tcp),
+        ];
+        let peer: Ipv4Addr = "10.77.0.2".parse().unwrap();
+        let user = Flow {
+            proto: conntrack::TCP,
+            orig_dst: "203.0.113.5".parse().unwrap(),
+            orig_port: 443,
+            reply_src: peer,
+            reply_port: 8443,
+            tcp_state: 3,
+            expires: 432_000,
+        };
+        let mut open = [Open::default(); 2];
+        let mut note = |f: Flow| note_open(&mut open, &ports, peer, 432_000, &f);
+        note(user);
+        note(user);
+        note(Flow {
+            proto: conntrack::UDP,
+            ..user
+        });
+        note(Flow {
+            orig_port: 80,
+            reply_port: 8080,
+            ..user
+        });
+        // Not this tunnel's: another server's answer, a port it does not forward, a
+        // protocol it does not, an address it does not listen on, the health check's own.
+        note(Flow {
+            reply_src: "10.78.0.2".parse().unwrap(),
+            ..user
+        });
+        note(Flow {
+            orig_port: 22,
+            ..user
+        });
+        note(Flow {
+            proto: conntrack::UDP,
+            orig_port: 80,
+            reply_port: 8080,
+            ..user
+        });
+        note(Flow {
+            orig_dst: "203.0.113.6".parse().unwrap(),
+            orig_port: 80,
+            reply_port: 8080,
+            ..user
+        });
+        note(Flow {
+            orig_dst: peer,
+            ..user
+        });
+        assert_eq!(open, [Open { tcp: 2, udp: 1 }, Open { tcp: 1, udp: 0 }]);
+    }
+
+    #[test]
+    fn the_round_trip_is_read_from_either_ping() {
+        let ms = |t: &str| round_trip(t).map(|d| d.as_secs_f64() * 1000.0);
+        let iputils = "PING 10.77.0.2 (10.77.0.2) from 10.77.0.1 kz-1: 56(84) bytes of data.\n\n\
+            --- 10.77.0.2 ping statistics ---\n\
+            1 packets transmitted, 1 received, 0% packet loss, time 0ms\n\
+            rtt min/avg/max/mdev = 71.250/71.250/71.250/0.000 ms\n";
+        assert_eq!(ms(iputils), Some(71.25));
+        let busybox = "round-trip min/avg/max = 0.5/0.5/0.5 ms\n";
+        assert_eq!(ms(busybox), Some(0.5));
+        assert_eq!(ms("1 packets transmitted, 0 received"), None);
+    }
+
+    #[test]
+    fn the_health_check_says_whether_the_link_or_the_service_is_at_fault() {
+        let to: SocketAddr = "10.77.0.2:8443".parse().unwrap();
+        let failed = |k: std::io::ErrorKind| Err(std::io::Error::from(k));
+        assert_eq!(reached(Ok(()), true, to), (ProbeOutcome::Ok, None));
+        let (outcome, why) = reached(failed(std::io::ErrorKind::ConnectionRefused), true, to);
+        assert_eq!(outcome, ProbeOutcome::TargetFailed);
+        assert!(why.unwrap().contains("0.0.0.0"));
+        let (outcome, _) = reached(failed(std::io::ErrorKind::TimedOut), true, to);
+        assert_eq!(outcome, ProbeOutcome::TargetFailed);
+        let (outcome, _) = reached(failed(std::io::ErrorKind::TimedOut), false, to);
+        assert_eq!(outcome, ProbeOutcome::Failed);
+        let p = |port, target_port, protocol| Port {
+            address: None,
+            port,
+            target_port,
+            protocol,
+        };
+        let ports = [
+            p(1, 443, ForwardProtocol::Tcp),
+            p(2, 443, ForwardProtocol::TcpUdp),
+            p(3, 53, ForwardProtocol::Udp),
+        ];
+        assert_eq!(tcp_targets(&ports), [443]);
     }
 
     #[test]

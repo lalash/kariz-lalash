@@ -151,13 +151,14 @@ first GRE one. See [GRE, IPIP, FOU or VXLAN](networks.md#gre-ipip-fou-or-vxlan).
 - **Kariz changes the firewall for it** (and only for it): on the entry server, `nat
   PREROUTING` DNAT from each port to `EXIT:PORT`, `nat POSTROUTING` SNAT to the entry server's
   address on the link, `filter FORWARD` rules that let the packets through and count them (the
-  tunnel's traffic and quota), TCP MSS clamping in `mangle FORWARD`, and `filter INPUT` for the
+  tunnel's traffic, connections and quota), TCP MSS clamping in `mangle FORWARD`, and `filter INPUT` for the
   link on both servers. Every rule carries the comment `kariz-gre:NAME`; they are removed when
   the tunnel stops or is deleted, and put back by themselves if a firewall reload takes them
   away. It also turns on `net.ipv4.ip_forward` on the entry server (and leaves it on).
 - **The service on the exit server must listen on every address** (`0.0.0.0`) or on its
   address on the link: the packets reach it there, not at 127.0.0.1. The target in the wizard
-  stays `127.0.0.1:PORT`; only its port is used.
+  stays `127.0.0.1:PORT`; only its port is used. The entry side connects to it every 15 seconds
+  and says when it does not take connections ([`probe`](status.md#probe-can-a-user-get-through)).
 - **IPv4 users only** (the kernel's IPv4 NAT), TCP and UDP. No PROXY headers, no packet
   duplication, no mux or cipher settings: the kernel forwards packets as they are.
 - Linux, root (the tunnel service is), and `iptables` with the `nat` table on both servers.

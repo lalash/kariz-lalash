@@ -17,6 +17,7 @@ cleanup() {
     for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
     ip netns del kza 2>/dev/null || true
     ip netns del kzb 2>/dev/null || true
+    ip netns del kzc 2>/dev/null || true
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -173,6 +174,95 @@ EOF
     echo "a Kariz tunnel works over the private addresses"
     for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
     PIDS=()
+fi
+
+# a kernel tunnel (transport "gre"): the entry's kernel forwards a user's connections over the
+# link, and `status` tells their number, their bytes, the round trip and the service's health
+if [[ -n "$KARIZ" ]] && command -v iptables >/dev/null; then
+    ip netns add kzc
+    ip link add vu type veth peer name vc
+    ip link set vu netns kza
+    ip link set vc netns kzc
+    ip -n kza addr add 192.0.3.1/24 dev vu
+    ip -n kzc addr add 192.0.3.2/24 dev vc
+    ip -n kza link set vu up
+    ip -n kzc link set vc up
+    cat >"$WORK/kexit.toml" <<EOF
+role = "exit"
+mode = "direct"
+[tunnel]
+transport = "gre"
+listen = "10.77.0.2:3081"
+token = "gre-test-token-0123456789abcdef"
+EOF
+    cat >"$WORK/kentry.toml" <<EOF
+role = "entry"
+mode = "direct"
+[tunnel]
+transport = "gre"
+remote = "10.77.0.2:3081"
+token = "gre-test-token-0123456789abcdef"
+[[forward]]
+listen = "0.0.0.0:18090"
+target = "127.0.0.1:18091"
+EOF
+    head -c 3000000 /dev/zero >"$WORK/big"
+    ip netns exec kzb "$KARIZ" run -c "$WORK/kexit.toml" >"$WORK/kexit.log" 2>&1 &
+    PIDS+=($!)
+    ip netns exec kza "$KARIZ" run -c "$WORK/kentry.toml" >"$WORK/kentry.log" 2>&1 &
+    PIDS+=($!)
+    # want PYTHON-EXPRESSION: waits until the entry side's status `s` satisfies it
+    want() {
+        local out=""
+        for _ in $(seq 1 30); do
+            out=$("$KARIZ" status -c "$WORK/kentry.toml" --json 2>&1 || true)
+            if python3 -c 'import json,sys
+s=json.loads(sys.argv[1]); t=s["totals"]; p=s.get("probe") or {}
+sys.exit(not eval(sys.argv[2]))' "$out" "$1" 2>/dev/null; then
+                return 0
+            fi
+            sleep 1
+        done
+        echo "the kernel tunnel's status never had: $1" >&2
+        echo "$out" >&2
+        cat "$WORK/kentry.log" >&2
+        exit 1
+    }
+    want 's["peer"]["connected"] and 0 < s["peer"]["rtt_ms"] < 1000'
+    # nothing listens on the exit server yet: said by the health check
+    want 'p["outcome"] == "target_failed" and "refused" in p["error"]'
+    ip netns exec kzb python3 -m http.server 18091 --bind 0.0.0.0 --directory "$WORK" >/dev/null 2>&1 &
+    PIDS+=($!)
+    sleep 1
+    # the bytes are there as soon as they are asked for, not at some next reading
+    test "$(ip netns exec kzc curl -sf --max-time 10 http://192.0.3.1:18090/big | wc -c)" = 3000000
+    python3 -c 'import json,sys
+t=json.loads(sys.argv[1])["totals"]
+sys.exit(not (t["bytes_down"] > 3000000 and t["tcp_total"] == 1))' \
+        "$("$KARIZ" status -c "$WORK/kentry.toml" --json)"
+    # two users stay connected: two open connections, and none once they left
+    ip netns exec kzc python3 -c 'import socket,time
+a=[socket.create_connection(("192.0.3.1",18090)) for _ in range(2)]
+time.sleep(12)' &
+    want 't["tcp_open"] == 2 and t["tcp_total"] == 3'
+    want 't["tcp_open"] == 0'
+    want 'p["outcome"] == "ok" and p["target"] == "10.77.0.2:18091"'
+    want 's["peer"]["connected_secs"] > 10'
+    # the rules taken away (a firewall reload): put back, and the count goes on
+    ip netns exec kza iptables -F FORWARD
+    ip netns exec kza iptables -t nat -F
+    want 't["bytes_down"] > 3000000 and t["tcp_total"] == 3'
+    sleep 14
+    test "$(ip netns exec kzc curl -sf --max-time 10 http://192.0.3.1:18090/big | wc -c)" = 3000000
+    want 't["bytes_down"] > 6000000 and t["tcp_total"] == 4'
+    for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+    PIDS=()
+    sleep 1
+    if ip netns exec kza iptables-save | grep kariz-gre; then
+        echo "the kernel tunnel left rules behind" >&2
+        exit 1
+    fi
+    echo "a kernel tunnel counts its traffic and connections, and checks its service"
 fi
 
 # ---- VXLAN ----

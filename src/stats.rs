@@ -5,8 +5,10 @@
 //! runs in the background. Reading them ([`Stats::snapshot`]) never touches the tunnel.
 
 use std::fmt::Display;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -87,6 +89,18 @@ impl ForwardStats {
     /// A channel for a user could not be opened, or the exit side refused it.
     pub fn open_failed(&self) {
         self.open_failures.fetch_add(1, Relaxed);
+    }
+
+    /// What the kernel counted for a port it forwards by itself (`gre`): TCP connections and
+    /// UDP flows, open now and since start.
+    pub fn kernel_open(&self, tcp: u64, udp: u64) {
+        self.tcp_open.store(tcp, Relaxed);
+        self.udp_open.store(udp, Relaxed);
+    }
+
+    pub fn kernel_totals(&self, tcp: u64, udp: u64) {
+        self.tcp_total.store(tcp, Relaxed);
+        self.udp_total.store(udp, Relaxed);
     }
 
     /// A user connection or UDP flow was closed: its address had `max_conns_per_ip` open.
@@ -203,6 +217,9 @@ pub struct Peer {
     max_streams: u64,
     /// New connections that found every session full.
     full: AtomicU64,
+    /// A link with no sessions, watched by pings (`gre`): since when the other side answers
+    /// without a break, and the last round trip.
+    answers: Mutex<Option<(Instant, Option<Duration>)>>,
 }
 
 impl Peer {
@@ -223,6 +240,32 @@ impl Peer {
     pub fn link_up(&self) {
         self.handshakes_ok.fetch_add(1, Relaxed);
         *lock(&self.last_ok) = Some(Instant::now());
+    }
+
+    /// The other side answered a ping across a link that has no sessions.
+    pub fn answered(&self, rtt: Option<Duration>) {
+        let mut answers = lock(&self.answers);
+        match answers.as_mut() {
+            Some((_, last)) => {
+                *last = rtt;
+                *lock(&self.last_ok) = Some(Instant::now());
+            }
+            None => {
+                *answers = Some((Instant::now(), rtt));
+                self.link_up();
+            }
+        }
+    }
+
+    /// The other side of such a link stopped answering.
+    pub fn silent(&self, error: &dyn Display) {
+        *lock(&self.answers) = None;
+        self.failed(error);
+    }
+
+    /// The last round trip, while the other side of such a link answers.
+    pub fn answers(&self) -> Option<Option<Duration>> {
+        lock(&self.answers).map(|(_, rtt)| rtt)
     }
 
     /// Connecting to or authenticating the other side failed.
@@ -250,16 +293,20 @@ impl Peer {
             let ok = last_ok.is_some_and(|ok| last_error.as_ref().map_or(true, |(e, _)| ok > *e));
             (ok, if ok { last_ok } else { None })
         };
+        let answers = *lock(&self.answers);
+        let connected_since = answers.map(|(since, _)| since).or(connected_since);
         // The transports the live sessions run over (only an `auto` tunnel names them).
         let mut via: Vec<&'static str> =
             sessions.iter().filter_map(|(_, s)| s.transport()).collect();
         via.sort_unstable();
         via.dedup();
         let rtts: Vec<Duration> = sessions.iter().filter_map(|(_, s)| s.rtt()).collect();
-        let rtt_ms = (!rtts.is_empty()).then(|| {
-            let mean = rtts.iter().sum::<Duration>() / rtts.len() as u32;
-            (mean.as_secs_f64() * 10_000.0).round() / 10.0
-        });
+        let rtt_ms = if rtts.is_empty() {
+            answers.and_then(|(_, rtt)| rtt)
+        } else {
+            Some(rtts.iter().sum::<Duration>() / rtts.len() as u32)
+        }
+        .map(|mean| (mean.as_secs_f64() * 10_000.0).round() / 10.0);
         // A draining session still carries its streams but takes no new ones.
         let streams = sessions.iter().map(|(_, s)| s.stream_count() as u64).sum();
         let open_sessions = sessions.iter().filter(|(_, s)| !s.is_draining()).count() as u64;
@@ -411,6 +458,17 @@ pub struct Stats {
     pub targets: Targets,
     /// Entry side.
     pub probe: Probe,
+    /// Brings counters kept elsewhere (the kernel's) up to date before they are read.
+    refresh: OnceLock<Refresh>,
+}
+
+/// What reads the counters that are not Kariz's own.
+struct Refresh(Box<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>);
+
+impl std::fmt::Debug for Refresh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Refresh")
+    }
 }
 
 impl Stats {
@@ -444,7 +502,28 @@ impl Stats {
                 .collect(),
             targets: Targets::default(),
             probe: Probe::default(),
+            refresh: OnceLock::new(),
         })
+    }
+
+    /// `read` runs before every answer to `status`, so the numbers in it are of that moment:
+    /// a rate worked out from two answers is then the real one.
+    pub fn refresh_with<F>(&self, read: impl Fn() -> F + Send + Sync + 'static)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let _ = self
+            .refresh
+            .set(Refresh(Box::new(move || Box::pin(read()))));
+    }
+
+    /// The `status` document, with the counters kept elsewhere read now (or, when that
+    /// takes too long, as they were last).
+    pub async fn fresh_snapshot(&self) -> Status {
+        if let Some(refresh) = self.refresh.get() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), (refresh.0)()).await;
+        }
+        self.snapshot()
     }
 
     /// The `status` document.
@@ -638,6 +717,41 @@ mod tests {
         target = "127.0.0.1:53"
         protocol = "tcp+udp"
     "#;
+
+    #[tokio::test]
+    async fn a_link_watched_by_pings_says_its_round_trip_and_since_when() {
+        let config = ENTRY.replace("tcpmux", "tcp");
+        let stats = Stats::new(&Config::parse(&config).unwrap());
+        assert_eq!(stats.snapshot().peer.rtt_ms, None);
+        stats.peer.answered(Some(Duration::from_micros(71_250)));
+        let since = stats.peer.answers.lock().unwrap().unwrap().0;
+        stats.peer.answered(Some(Duration::from_micros(72_300)));
+        let p = stats.snapshot().peer;
+        assert!(p.connected);
+        assert_eq!((p.rtt_ms, p.handshakes_ok), (Some(72.3), 1));
+        assert_eq!(p.connected_secs, Some(0));
+        // The second answer does not start the time again.
+        assert_eq!(stats.peer.answers.lock().unwrap().unwrap().0, since);
+        std::thread::sleep(Duration::from_millis(5));
+        stats.peer.silent(&"no answer");
+        let p = stats.snapshot().peer;
+        assert!(!p.connected);
+        assert_eq!((p.rtt_ms, p.connected_secs), (None, None));
+
+        // Counters kept elsewhere are read when the status is asked for.
+        let web = stats.forwards[0].clone();
+        stats.refresh_with(move || {
+            let web = web.clone();
+            async move {
+                web.traffic.down.store(500, Relaxed);
+                web.kernel_open(3, 0);
+                web.kernel_totals(9, 0);
+            }
+        });
+        assert_eq!(stats.snapshot().totals.bytes_down, 0);
+        let t = stats.fresh_snapshot().await.totals;
+        assert_eq!((t.bytes_down, t.tcp_open, t.tcp_total), (500, 3, 9));
+    }
 
     #[test]
     fn forward_counters_add_up() {

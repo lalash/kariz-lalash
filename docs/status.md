@@ -113,8 +113,8 @@ Readers must ignore fields they do not know: later versions add fields and raise
 | `connected` | with mux (and QUIC): at least one session is up. Without mux: the last attempt to connect or authenticate succeeded |
 | `sessions` | live sessions; `null` without mux |
 | `sessions_wanted` | how many the dialing side keeps up (`mux.connections`); `null` on the accepting side and without mux |
-| `connected_secs` | how long the oldest live session has been up (without mux: since the last success); `null` while not connected |
-| `rtt_ms` | round-trip time to the other side, averaged over the sessions: from mux pings (smoothed, 7/8 old + 1/8 new) or QUIC's own estimate. `null` without mux, and until the first ping is answered |
+| `connected_secs` | how long the oldest live session has been up (without mux: since the last success; a `gre` tunnel: since the other side answers its pings without a break); `null` while not connected |
+| `rtt_ms` | round-trip time to the other side, averaged over the sessions: from mux pings (smoothed, 7/8 old + 1/8 new) or QUIC's own estimate; on a `gre` tunnel the last ping across the link. `null` for others without mux, and until the first ping is answered |
 | `handshakes_ok`, `handshakes_failed` | tunnel handshakes since start, both directions. On a listening side, failures include connections from scanners |
 | `last_error` | `{ "secs_ago": 12, "text": "authentication failed" }` for the last failed connect or handshake, or `null`. A refused or unreachable other side shows at once; a token mismatch takes longer: the listening side keeps a failed connection open for a random 5-30 s before it gives up (so probes learn nothing), and the dialing side reports it when its handshake times out (`tuning.handshake_timeout_secs`, 10 s) |
 | `streams`, `streams_max` | with mux: streams open over all live sessions, and how many those sessions take (`mux.max_streams` each; a session that is being replaced takes none). `null` without mux |
@@ -127,7 +127,7 @@ On the entry side, one entry per `[[forward]]` rule, in config order, and their 
 
 | Field | Meaning |
 |---|---|
-| `tcp_open`, `tcp_total` | user connections open now, and since start |
+| `tcp_open`, `tcp_total` | user connections open now, and since start. On a `gre` tunnel they are counted from the kernel's connection tracking, every few seconds; a connection that moved nothing for an hour is left out |
 | `udp_flows`, `udp_total` | UDP flows (one per client address) open now, and since start |
 | `bytes_up`, `bytes_down` | since start, counted as data flows (not when a connection ends) |
 | `open_failures` | user connections and flows that could not be carried: no session to the exit side in time, every session full, or the exit could not reach the target |

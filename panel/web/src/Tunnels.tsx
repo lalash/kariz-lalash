@@ -311,7 +311,7 @@ function HealthBlock({ tunnel }: { tunnel: Tunnel }) {
       </span>
     );
   } else if (p.outcome === "target_failed") {
-    line = <b className="err">{t("td.health.target", { target })}</b>;
+    line = <b className="err">{t(tunnel.transport === "gre" ? "td.health.service" : "td.health.target", { target })}</b>;
   } else if (p.outcome === "failed") {
     line = <b className="err">{t("td.health.failed")}</b>;
   } else {
@@ -385,6 +385,8 @@ function TunnelPage({
   const forwards = tunnel.entry?.tunnel.forwards ?? tunnel.exit?.tunnel.forwards ?? [];
   const status = tunnel.entry?.tunnel.status ?? null;
   const up = tunnel.state === "up";
+  // The kernel carries it: there are no Kariz sessions to count.
+  const kernel = tunnel.transport === "gre";
   const r = rateParts(tunnel.rate);
   const moved = bytes(status ? status.totals.bytes_up + status.totals.bytes_down : 0);
   const mode = tunnel.entry?.tunnel.mode ?? tunnel.exit?.tunnel.mode ?? "";
@@ -572,7 +574,7 @@ function TunnelPage({
       />
 
       <div className="tab-panel" role="tabpanel" id="td-panel-overview" aria-labelledby="td-tab-overview" hidden={tab !== "overview"}>
-        <div className="stats five">
+        <div className={`stats ${kernel ? "" : "five"}`}>
           <div className="card stat-card">
             <Stat label={t("td.rate")} icon="pulse" tone="water" value={up ? num(r.value, r.decimals) : "—"} unit={up ? r.unit : undefined} />
           </div>
@@ -582,9 +584,11 @@ function TunnelPage({
           <div className="card stat-card">
             <Stat label={t("tun.conns")} icon="link" value={up ? num(tunnel.connections) : "—"} />
           </div>
-          <div className="card stat-card">
-            <Stat label={t("tun.sessions")} icon="tunnels" value={status?.peer.sessions != null ? num(status.peer.sessions) : "—"} />
-          </div>
+          {!kernel && (
+            <div className="card stat-card">
+              <Stat label={t("tun.sessions")} icon="tunnels" value={status?.peer.sessions != null ? num(status.peer.sessions) : "—"} />
+            </div>
+          )}
           <div className="card stat-card">
             <Stat label={t("td.moved")} icon="download" value={status ? num(moved.value, moved.decimals) : "—"} unit={status ? moved.unit : undefined} />
           </div>

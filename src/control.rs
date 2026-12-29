@@ -119,7 +119,8 @@ where
     let options = match parse_request(&line) {
         Ok(Request::Speedtest(options)) => options,
         Ok(Request::Status) => {
-            let doc = serde_json::to_string(&stats.snapshot()).map_err(io::Error::other)?;
+            let doc =
+                serde_json::to_string(&stats.fresh_snapshot().await).map_err(io::Error::other)?;
             writer.write_all(format!("---\n{doc}\n").as_bytes()).await?;
             return writer.flush().await;
         }
